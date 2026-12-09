@@ -1225,9 +1225,15 @@ def test_analysis_persists_and_crawls_compare():
 
         with client.session_transaction() as s:
             s['user_id'] = 2
+            s['tier'] = 'user'  # Marketwake: admins may open any crawl, so test as a plain user
         denied = client.get(f'/api/crawls/compare?previous={first.crawl_id}&current={second.crawl_id}')
         result("compare: another user's crawls are refused", denied.status_code == 403,
                str(denied.status_code))
+        with client.session_transaction() as s:
+            s['tier'] = 'admin'
+        allowed = client.get(f'/api/crawls/compare?previous={first.crawl_id}&current={second.crawl_id}')
+        result("compare: an admin can compare another user's crawls (Marketwake)",
+               allowed.status_code == 200, str(allowed.status_code))
 
         # Resuming a crawl whose analysis already ran recomputes the
         # site-wide issues instead of saving them a second time
@@ -1970,7 +1976,8 @@ def test_warc_download_list_and_delete_endpoints():
         warc_archiver.WarcArchiver(archive_path).write_response('https://site.test/', 200, [], b'<html></html>')
         archive_bytes = open(archive_path, 'rb').read()
 
-        owner, other = env.client(owner_id), env.client(other_id)
+        # Marketwake: admins may open any crawl, so the stranger is a plain user
+        owner, other = env.client(owner_id), env.client(other_id, tier='user')
         download = owner.get(f'/api/crawls/{archived_crawl}/warc')
         result('warc endpoint: the owner downloads the archive as a .warc.gz attachment',
                download.status_code == 200 and download.data == archive_bytes
@@ -2064,6 +2071,37 @@ def _playwright_available():
         return False
 
 
+def test_redirect_responses_and_temporary_flag():
+    """Marketwake: redirect rows get no page-content issues, and 302/307 are flagged as temporary."""
+    from src.core.issue_detector import IssueDetector
+    from src.core.crawl_analysis import CrawlAnalyzer
+
+    def names(result_row):
+        detector = IssueDetector([])
+        detector.detect_issues(result_row)
+        return sorted(i['issue'] for i in detector.detected_issues)
+
+    target = 'https://site.test/new'
+    for code in (301, 302, 307, 308):
+        got = names({'url': f'https://site.test/r{code}', 'status_code': code,
+                     'content_type': 'text/html', 'redirect_target': target})
+        want = sorted([f'{code} Redirect'] + (['Temporary Redirect'] if code in (302, 307) else []))
+        result(f'redirect not followed: a {code} row gets only redirect issues', got == want, str(got))
+
+    def temp_issues(hops):
+        row = {'url': 'https://site.test/old', 'status_code': 200, 'content_type': 'text/html',
+               'redirects': [{'url': 'https://site.test/old', 'status_code': c} for c in hops],
+               'redirected_to': target}
+        _, issues = CrawlAnalyzer().analyze([row], [])
+        return [i for i in issues if i['issue'] == 'Temporary Redirect']
+
+    flagged = temp_issues([307])
+    result('redirect followed: a 307 hop is flagged as temporary, naming its target',
+           len(flagged) == 1 and '307' in flagged[0]['details'] and target in flagged[0]['details'],
+           str(flagged))
+    result('redirect followed: a 301 hop is not flagged as temporary', not temp_issues([301]))
+
+
 TESTS = (
     test_cross_domain_redirect,
     test_external_images,
@@ -2106,6 +2144,7 @@ TESTS = (
     test_warc_setting_needs_the_javascript_tier,
     test_warc_download_list_and_delete_endpoints,
     test_crawls_are_private_to_their_owner_and_guest_session,
+    test_redirect_responses_and_temporary_flag,
 )
 
 

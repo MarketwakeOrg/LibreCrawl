@@ -25,6 +25,23 @@ LINK_SCORE_DAMPING = 0.85
 LINK_SCORE_ITERATIONS = 40
 LINK_SCORE_TIME_BUDGET_SECONDS = 30
 MAX_REDIRECT_HOPS = 10
+
+# Marketwake: 302 and 307 tell search engines a move is temporary, so the old
+# URL keeps its place in the index. Flag them so audits can check whether the
+# move should be permanent (301/308).
+TEMPORARY_REDIRECT_CODES = (302, 307)
+
+
+def temporary_redirect_issue(url, status_code, target=''):
+    where = f' to {target}' if target else ''
+    return {
+        'url': url,
+        'type': 'warning',
+        'category': 'Redirects',
+        'issue': 'Temporary Redirect',
+        'details': f'{status_code} temporary redirect{where}. '
+                   'Use a 301 or 308 if the move is permanent.'
+    }
 EXAMPLES_PER_ISSUE = 3
 
 # Issues produced by the site-wide pass. A resumed crawl recomputes them at
@@ -460,6 +477,12 @@ class CrawlAnalyzer:
                 continue
             path = [str((h or {}).get('url') or '?') for h in history] + [r.get('redirected_to') or '?']
             status = r.get('status_code')
+            # Marketwake: flag the first temporary hop of a followed redirect
+            for i, h in enumerate(history):
+                code = (h or {}).get('status_code')
+                if code in TEMPORARY_REDIRECT_CODES:
+                    issues.append(temporary_redirect_issue(r['url'], code, path[i + 1]))
+                    break
             if len(history) >= 2:
                 issues.append({
                     'url': r['url'], 'type': 'warning', 'category': 'Redirects',

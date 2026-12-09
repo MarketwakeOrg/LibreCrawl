@@ -8,7 +8,8 @@ from fnmatch import fnmatch
 from urllib.parse import urlsplit
 
 from .crawl_analysis import (canonical_target, canonical_targets, is_canonicalised,
-                             noindex_source, nofollow_source)
+                             noindex_source, nofollow_source,
+                             TEMPORARY_REDIRECT_CODES, temporary_redirect_issue)
 
 # Near-duplicate detection is bounded so a large site can never hold a crawl in
 # "finishing up" indefinitely: when the budget is exhausted the pass stops with
@@ -92,6 +93,16 @@ class IssueDetector:
         if content_type and 'html' not in content_type.lower():
             return
 
+        # Marketwake: a redirect response (seen with Follow Redirects off) has
+        # no page of its own, so page content checks would only report false
+        # "missing title/H1/meta" issues. Report the redirect itself instead.
+        status_code = result.get('status_code') or 0
+        if 300 <= status_code < 400:
+            self._check_redirect_response_issues(result, issues)
+            with self.issues_lock:
+                self.detected_issues.extend(issues)
+            return
+
         # Critical SEO Issues
         self._check_title_issues(result, issues)
         self._check_meta_description_issues(result, issues)
@@ -109,6 +120,21 @@ class IssueDetector:
         # Add all detected issues
         with self.issues_lock:
             self.detected_issues.extend(issues)
+
+    def _check_redirect_response_issues(self, result, issues):
+        """Issues for a 3xx response that was not followed (Marketwake)"""
+        url = result.get('url', '')
+        status_code = result.get('status_code') or 0
+        target = result.get('redirect_target') or ''
+        issues.append({
+            'url': url,
+            'type': 'info',
+            'category': 'Technical',
+            'issue': f'{status_code} Redirect',
+            'details': f'URL redirects to {target}' if target else 'URL redirects to another location'
+        })
+        if status_code in TEMPORARY_REDIRECT_CODES:
+            issues.append(temporary_redirect_issue(url, status_code, target))
 
     def _check_title_issues(self, result, issues):
         """Check for title-related issues"""
