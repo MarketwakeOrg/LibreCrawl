@@ -1586,6 +1586,8 @@ def crawl_stats():
     """Get statistics about user's crawls"""
     try:
         user_id = session.get('user_id')
+        # Marketwake: admins see stats across all users' crawls, matching the crawl list
+        is_admin = session.get('tier') == 'admin'
         from src.crawl_db import get_crawl_count, get_database_size_mb
         import sqlite3
 
@@ -1593,19 +1595,26 @@ def crawl_stats():
         conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'users.db'))
         cursor = conn.cursor()
 
-        cursor.execute('''
-            SELECT status, COUNT(*) as count
-            FROM crawls
-            WHERE user_id = ?
-            GROUP BY status
-        ''', (user_id,))
+        if is_admin:
+            cursor.execute('''
+                SELECT status, COUNT(*) as count
+                FROM crawls
+                GROUP BY status
+            ''')
+        else:
+            cursor.execute('''
+                SELECT status, COUNT(*) as count
+                FROM crawls
+                WHERE user_id = ?
+                GROUP BY status
+            ''', (user_id,))
 
         status_counts = {row[0]: row[1] for row in cursor.fetchall()}
         conn.close()
 
         return jsonify({
             'success': True,
-            'total_crawls': get_crawl_count(user_id),
+            'total_crawls': get_crawl_count(user_id, is_admin=is_admin),
             'by_status': status_counts,
             'database_size_mb': get_database_size_mb()
         })
