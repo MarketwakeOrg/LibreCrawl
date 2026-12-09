@@ -9,19 +9,36 @@ import argparse
 import secrets
 import string
 import os
-from io import StringIO
+import re
+import sys
+import base64
+from io import StringIO, BytesIO
 from datetime import datetime, timedelta
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for
+
+# UTF-8 output everywhere: Windows writes redirected output in cp1252, which can't encode the log's emoji
+sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+
+# Load .env before importing src modules: several of them (email_service's
+# SMTP settings, for one) read environment variables at import time.
+from dotenv import load_dotenv
+load_dotenv()
+
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file
 from flask_compress import Compress
 from functools import wraps
 from src.crawler import WebCrawler
+from src.core.ngram_analyzer import NgramAnalyzer
 from src.settings_manager import SettingsManager
-from src.auth_db import init_db, create_user, authenticate_user, get_user_by_id, log_guest_crawl, get_guest_crawls_last_24h, verify_user, set_user_tier, create_verification_token, verify_token, get_user_by_email
-from src.email_service import send_verification_email, send_welcome_email
 
-# Load environment variables from .env file
-from dotenv import load_dotenv
-load_dotenv()
+NGRAM_EXPORT_FIELDS = [
+    'gram', 'body', 'density', 'body_unlinked', 'headings',
+    'title', 'inlinks_anchor', 'inlinks_alt', 'total', 'url_count'
+]
+from src.auth_db import init_db, create_user, authenticate_user, get_user_by_id, log_guest_crawl, get_guest_crawls_last_24h, verify_user, set_user_tier, create_verification_token, verify_token, get_user_by_email, get_or_create_zoho_user, get_user_settings, save_user_settings, claim_first_admin
+from src.email_service import send_verification_email, send_welcome_email, is_email_configured
+from src.zoho_oauth import ZohoOAuthConfig, ZohoOAuthError
+from src.core.warc_archiver import warc_path_for_crawl
 
 # Parse command line arguments
 parser = argparse.ArgumentParser(description='LibreCrawl - SEO Spider Tool')
@@ -44,6 +61,20 @@ DISABLE_REGISTER = args.disable_register or os.getenv('REGISTRATION_DISABLED', '
 DISABLE_GUEST = args.disable_guest or os.getenv('DISABLE_GUEST', '').lower() in ('true', '1', 'yes')
 DEMO_MODE = args.demo or os.getenv('DEMO_MODE', '').lower() in ('true', '1', 'yes')
 SKIP_AUTH = args.dangerously_skip_auth or os.getenv('DANGEROUSLY_SKIP_AUTH', '').lower() in ('true', '1', 'yes')
+# Viewing, loading or resuming a saved crawl holds all of its rows in memory at
+# once (a few KB each), so a crawl bigger than this is refused rather than
+# letting the process be killed for running out of memory.
+LOAD_MAX_ROWS = int(os.getenv('LOAD_MAX_ROWS', '500000'))
+
+# macOS's AirPlay Receiver already listens on 5000
+DEFAULT_PORT = 5001 if sys.platform == 'darwin' else 5000
+try:
+    PORT = int(os.getenv('PORT') or DEFAULT_PORT)
+    if not 1 <= PORT <= 65535:
+        raise ValueError
+except ValueError:
+    sys.exit(f"PORT must be a number from 1 to 65535, got {os.getenv('PORT')!r}")
+ZOHO = ZohoOAuthConfig(registration_disabled=DISABLE_REGISTER)
 
 app = Flask(__name__, template_folder='web/templates', static_folder='web/static')
 app.secret_key = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
@@ -180,6 +211,18 @@ if DISABLE_GUEST:
     print("Guest login is not allowed")
     print("=" * 60)
 
+if not LOCAL_MODE and not SKIP_AUTH and not is_email_configured():
+    from src.auth_db import has_admin
+    print("=" * 60)
+    print("EMAIL NOT CONFIGURED (no SMTP_USER / SMTP_PASSWORD)")
+    print("Accounts can't be verified by email.")
+    if has_admin():
+        print("New accounts need approval: python manage.py approve <username>")
+    else:
+        print("No admin account yet: the first account to register (or an")
+        print("existing unverified account logging in) becomes the admin.")
+    print("=" * 60)
+
 if DEMO_MODE:
     print("=" * 60)
     print("DEMO MODE ENABLED")
@@ -193,6 +236,15 @@ if SKIP_AUTH:
     print("Anyone can log in as any username with no password!")
     print("Username is used only to separate per-user sessions.")
     print("DO NOT use on a public network or production server!")
+    print("=" * 60)
+
+if ZOHO.enabled:
+    print("=" * 60)
+    print("ZOHO OAUTH LOGIN ENABLED")
+    print(f"Accounts server: {ZOHO.accounts_url}")
+    if ZOHO.allowed_domains:
+        print(f"Allowed email domains: {', '.join(ZOHO.allowed_domains)}")
+    print(f"New Zoho users: {'created with tier ' + repr(ZOHO.default_tier) if ZOHO.allow_signup else 'not allowed'}")
     print("=" * 60)
 
 def get_client_ip():
@@ -314,6 +366,46 @@ def start_cleanup_thread():
     cleanup_thread = threading.Thread(target=cleanup_loop, daemon=True)
     cleanup_thread.start()
     print("Started crawler instance cleanup thread")
+
+def flatten_custom_extraction(urls, fields, join=True):
+    """Expand the custom_extraction export field into one column per
+    extractor, named extract_<name>, in the order the rules ran.
+
+    Returns (rows, fields). Rows are shallow per-row dicts holding only
+    the exported fields. Multiple matches are joined with " | " unless
+    ``join`` is False (JSON keeps them as a list).
+    """
+    if 'custom_extraction' not in fields:
+        return urls, fields
+
+    names = []
+    for url_data in urls:
+        for name in (url_data.get('custom_extraction') or {}):
+            if name not in names:
+                names.append(name)
+
+    columns = {}
+    for name in names:
+        slug = re.sub(r'[^0-9A-Za-z]+', '_', name).strip('_').lower() or 'field'
+        key, n = f'extract_{slug}', 2
+        while key in columns.values() or key in fields:
+            key, n = f'extract_{slug}_{n}', n + 1
+        columns[name] = key
+
+    at = fields.index('custom_extraction')
+    plain = [f for f in fields if f != 'custom_extraction']
+    new_fields = fields[:at] + list(columns.values()) + fields[at + 1:]
+
+    def row(url_data):
+        out = {f: url_data.get(f, '') for f in plain}
+        extracted = url_data.get('custom_extraction') or {}
+        for name, key in columns.items():
+            values = extracted.get(name) or []
+            out[key] = ' | '.join(values) if join else values
+        return out
+
+    return [row(u) for u in urls], new_fields
+
 
 def generate_csv_export(urls, fields):
     """Generate CSV export content"""
@@ -502,7 +594,60 @@ def login_page():
     # Redirect to app if already logged in
     if 'user_id' in session:
         return redirect(url_for('index'))
-    return render_template('login.html', registration_disabled=DISABLE_REGISTER, guest_disabled=DISABLE_GUEST, skip_auth=SKIP_AUTH)
+    return render_template('login.html', registration_disabled=DISABLE_REGISTER, guest_disabled=DISABLE_GUEST, skip_auth=SKIP_AUTH,
+                           zoho_enabled=ZOHO.enabled, login_error=session.pop('login_error', None))
+
+def _zoho_redirect_uri():
+    return ZOHO.redirect_uri or url_for('zoho_callback', _external=True)
+
+@app.route('/auth/zoho/login')
+def zoho_login():
+    if not ZOHO.enabled:
+        return redirect(url_for('login_page'))
+    state = secrets.token_urlsafe(32)
+    session['zoho_oauth_state'] = state
+    return redirect(ZOHO.authorize_url(_zoho_redirect_uri(), state))
+
+@app.route('/auth/zoho/callback')
+def zoho_callback():
+    if not ZOHO.enabled:
+        return redirect(url_for('login_page'))
+
+    def fail(message):
+        session['login_error'] = message
+        return redirect(url_for('login_page'))
+
+    expected_state = session.pop('zoho_oauth_state', None)
+    if request.args.get('error'):
+        return fail('Zoho login was cancelled or denied.')
+    if not expected_state or not secrets.compare_digest(expected_state, request.args.get('state', '')):
+        return fail('Zoho login expired or was invalid. Please try again.')
+    code = request.args.get('code')
+    if not code:
+        return fail('Zoho did not return an authorization code.')
+
+    try:
+        accounts_server = ZOHO.accounts_server_for(request.args.get('accounts-server'))
+        identity = ZOHO.fetch_identity(code, _zoho_redirect_uri(), accounts_server)
+    except ZohoOAuthError as e:
+        print(f"Zoho OAuth error: {e}")
+        return fail(str(e))
+
+    if not ZOHO.domain_allowed(identity['email']):
+        return fail('Your Zoho account\'s email domain is not allowed to log in here.')
+
+    success, message, user_data = get_or_create_zoho_user(
+        identity['zoho_id'], identity['email'], identity['name'],
+        default_tier=ZOHO.default_tier, allow_create=ZOHO.allow_signup)
+    if not success:
+        return fail(message)
+
+    session.clear()
+    session['user_id'] = user_data['id']
+    session['username'] = user_data['username']
+    session['tier'] = user_data['tier']
+    session.permanent = True
+    return redirect(url_for('index'))
 
 @app.route('/register')
 def register_page():
@@ -582,6 +727,16 @@ def register():
             print(f"Error during local mode auto-verification: {e}")
             # Don't fail the registration, just log the error
             # The account is still created successfully
+    elif success and not is_email_configured():
+        # No SMTP: nobody can verify by email. The first account on the
+        # instance is its owner and becomes admin; anyone after that needs the
+        # admin to approve them (python manage.py approve <username>).
+        if claim_first_admin(user_id):
+            print(f"Email is not configured: '{username}' is the first account and is now the admin of this instance")
+            message = 'Account created! As the first account on this server, you are its admin. You can log in now.'
+        else:
+            message = ("Account created, but this server can't send verification emails, "
+                       "so whoever runs it needs to approve your account before you can log in.")
     elif success:
         # Not in local mode - send verification email
         is_resend = (message == 'resend')
@@ -625,7 +780,8 @@ def login():
         success, message = skip_auth_login(username)
         return jsonify({'success': success, 'message': message})
 
-    success, message, user_data = authenticate_user(username, password)
+    success, message, user_data = authenticate_user(username, password,
+                                                    email_configured=is_email_configured())
 
     if success:
         session['user_id'] = user_data['id']
@@ -687,6 +843,65 @@ def user_info():
         }
     })
 
+# ------------------------------------------------------------------
+# Per-user table view preferences (hidden columns in Overview/Internal/External)
+# ------------------------------------------------------------------
+UI_TABLES = ('overview', 'internal', 'external')
+
+def sanitize_table_preferences(preferences):
+    """Keep only known table names and string column keys."""
+    clean = {}
+    if not isinstance(preferences, dict):
+        return clean
+    for table in UI_TABLES:
+        entry = preferences.get(table)
+        if not isinstance(entry, dict):
+            continue
+        hidden = entry.get('hidden')
+        if not isinstance(hidden, list):
+            continue
+        clean[table] = {
+            'hidden': [str(key) for key in hidden if isinstance(key, str)]
+        }
+    return clean
+
+@app.route('/api/ui/preferences')
+@login_required
+def get_ui_preferences():
+    """Return the current user's table column preferences."""
+    user_id = session.get('user_id')
+    if user_id:
+        saved = get_user_settings(user_id) or {}
+        preferences = saved.get('uiPreferences', {})
+    else:
+        preferences = session.get('uiPreferences', {})
+    return jsonify({
+        'success': True,
+        'preferences': sanitize_table_preferences(preferences)
+    })
+
+@app.route('/api/ui/preferences', methods=['POST'])
+@login_required
+def save_ui_preferences():
+    """Persist the current user's table column preferences."""
+    data = request.get_json(silent=True) or {}
+    preferences = sanitize_table_preferences(data.get('preferences', data))
+
+    user_id = session.get('user_id')
+    if user_id:
+        saved = get_user_settings(user_id) or {}
+        saved['uiPreferences'] = preferences
+        success, message = save_user_settings(user_id, saved)
+        if not success:
+            return jsonify({'success': False, 'error': message}), 500
+    else:
+        session['uiPreferences'] = preferences
+
+    return jsonify({
+        'success': True,
+        'preferences': preferences
+    })
+
 @app.route('/')
 def index():
     # In local mode, auto-login if not already logged in
@@ -716,6 +931,14 @@ def start_crawl():
 
     data = request.get_json()
     url = data.get('url')
+
+    # List mode: crawl exactly these URLs, follow no links
+    url_list = None
+    if data.get('mode') == 'list':
+        url_list = data.get('urls')
+        if not isinstance(url_list, list) or len(url_list) == 0:
+            return jsonify({'success': False, 'error': 'List mode needs at least one URL'})
+        url = url or str(url_list[0])
 
     if not url:
         return jsonify({'success': False, 'error': 'URL is required'})
@@ -756,8 +979,12 @@ def start_crawl():
         crawler.config['demo_mode'] = True
         crawler.config['demo_memory_limit_bytes'] = int(1.5 * 1024 * 1024 * 1024)  # 1.5GB
 
-    # Pass user_id and session_id for database persistence
-    success, message = crawler.start_crawl(url, user_id=user_id, session_id=session_id)
+    # Pass user_id and session_id for database persistence. headless is for
+    # API clients that read the results back from the database and never
+    # watch the crawl live, so none of its data is held in memory.
+    success, message = crawler.start_crawl(url, user_id=user_id, session_id=session_id,
+                                           url_list=url_list,
+                                           headless=data.get('headless') is True)
 
     # Store crawl_id in session
     if success and crawler.crawl_id:
@@ -765,7 +992,12 @@ def start_crawl():
         # Also log to old crawl_history for compatibility
         log_crawl_start(user_id, url)
 
-    return jsonify({'success': success, 'message': message, 'crawl_id': crawler.crawl_id})
+    response = {'success': success, 'message': message, 'crawl_id': crawler.crawl_id}
+    if not success:
+        response['error'] = message
+    elif url_list is not None:
+        response['list_count'] = crawler.stats['discovered']
+    return jsonify(response)
 
 @app.route('/api/stop_crawl', methods=['POST'])
 @login_required
@@ -925,6 +1157,73 @@ def visualization_data():
             'edges': []
         })
 
+def filter_crawl_urls(urls, filter_type):
+    """Apply the left-side URL filters to n-gram analysis."""
+    if not filter_type:
+        return urls
+    result = []
+    for u in urls:
+        status = u.get('status_code')
+        content_type = (u.get('content_type') or '').lower()
+        if filter_type == 'internal':
+            keep = u.get('is_internal')
+        elif filter_type == 'external':
+            keep = not u.get('is_internal')
+        elif filter_type == '2xx':
+            keep = status is not None and 200 <= status < 300
+        elif filter_type == '3xx':
+            keep = status is not None and 300 <= status < 400
+        elif filter_type == '4xx':
+            keep = status is not None and 400 <= status < 500
+        elif filter_type == '5xx':
+            keep = status is not None and status >= 500
+        elif filter_type == 'no_response':
+            keep = status in (0, None) and u.get('error_type') != 'file_too_large'
+        elif filter_type == 'html':
+            keep = 'html' in content_type
+        elif filter_type == 'css':
+            keep = 'css' in content_type
+        elif filter_type == 'js':
+            keep = 'javascript' in content_type
+        elif filter_type == 'images':
+            keep = 'image' in content_type
+        elif filter_type == 'indexable':
+            keep = u.get('indexability') == 'Indexable'
+        elif filter_type == 'non_indexable':
+            keep = u.get('indexability') == 'Non-Indexable'
+        else:
+            keep = True
+        if keep:
+            result.append(u)
+    return result
+
+@app.route('/api/ngrams')
+@login_required
+def get_ngrams():
+    """Aggregate n-gram frequency across crawled pages and inlinks."""
+    try:
+        crawler = get_or_create_crawler()
+        n = request.args.get('n', 1, type=int)
+        url_filter = request.args.get('url', '').strip()
+        filter_type = request.args.get('filter', '').strip()
+
+        urls = filter_crawl_urls(crawler.crawl_results, filter_type)
+        selected = [u['url'] for u in urls if not url_filter or u.get('url') == url_filter]
+        links = crawler.link_manager.all_links if crawler.link_manager else []
+
+        rows = NgramAnalyzer().aggregate(urls, links, selected, n)
+        return jsonify({
+            'success': True,
+            'n': max(1, min(6, n)),
+            'url_count': len(selected),
+            'ngrams': rows
+        })
+    except Exception as e:
+        print(f"Error generating n-grams: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({'success': False, 'error': str(e)}), 500
+
 @app.route('/api/debug/memory')
 @login_required
 def debug_memory():
@@ -1071,8 +1370,11 @@ def list_crawls():
         limit = request.args.get('limit', 50, type=int)
         offset = request.args.get('offset', 0, type=int)
         status_filter = request.args.get('status')
+
         crawls = get_user_crawls(user_id, limit=limit, offset=offset, status_filter=status_filter, is_admin=is_admin)
         total_count = get_crawl_count(user_id, is_admin=is_admin)
+        for crawl in crawls:
+            crawl['has_warc'] = os.path.isfile(warc_path_for_crawl(crawl['id']))
 
         return jsonify({
             'success': True,
@@ -1082,12 +1384,25 @@ def list_crawls():
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
 
+def crawl_too_large_to_load(crawl_id):
+    """An error response when a saved crawl has too many rows to hold in memory, else None"""
+    from src.crawl_db import crawl_row_count
+
+    rows = crawl_row_count(crawl_id)
+    if rows <= LOAD_MAX_ROWS:
+        return None
+
+    return jsonify({
+        'success': False,
+        'error': f'This crawl has {rows:,} rows, more than the {LOAD_MAX_ROWS:,} that can be '
+                 f'loaded at once without running out of memory (set LOAD_MAX_ROWS to change it).'
+    }), 413
+
 @app.route('/api/crawls/<int:crawl_id>')
 @login_required
 def get_crawl(crawl_id):
     """Get complete crawl data by ID"""
     try:
-        user_id = session.get('user_id')
         from src.crawl_db import get_crawl_by_id, load_crawled_urls, load_crawl_links, load_crawl_issues
 
         # Get crawl metadata
@@ -1095,9 +1410,13 @@ def get_crawl(crawl_id):
         if not crawl:
             return jsonify({'success': False, 'error': 'Crawl not found'}), 404
 
-        # Check ownership (guests have user_id = None)
-        if user_id and crawl.get('user_id') != user_id and session.get('tier') != 'admin':
-            return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+        # Owners only; a guest sees only the crawls of its own session
+        if not _can_access_crawl(crawl):
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
+
+        too_large = crawl_too_large_to_load(crawl_id)
+        if too_large:
+            return too_large
 
         # Load all data
         urls = load_crawled_urls(crawl_id)
@@ -1121,7 +1440,6 @@ def get_crawl(crawl_id):
 def load_crawl_into_session(crawl_id):
     """Load a historical crawl into the current session"""
     try:
-        user_id = session.get('user_id')
         from src.crawl_db import get_crawl_by_id, load_crawled_urls, load_crawl_links, load_crawl_issues
 
         # Get crawl metadata
@@ -1130,8 +1448,12 @@ def load_crawl_into_session(crawl_id):
             return jsonify({'success': False, 'error': 'Crawl not found'}), 404
 
         # Check ownership
-        if user_id and crawl.get('user_id') != user_id and session.get('tier') != 'admin':
-            return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+        if not _can_access_crawl(crawl):
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
+
+        too_large = crawl_too_large_to_load(crawl_id)
+        if too_large:
+            return too_large
 
         # Get current crawler instance
         crawler = get_or_create_crawler()
@@ -1171,6 +1493,15 @@ def resume_crawl_endpoint(crawl_id):
         user_id = session.get('user_id')
         session_id = session.get('session_id')
 
+        # Ownership first, so a stranger can't learn a crawl's size from the 413
+        from src.crawl_db import get_crawl_by_id
+        if not _can_access_crawl(get_crawl_by_id(crawl_id)):
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
+
+        too_large = crawl_too_large_to_load(crawl_id)
+        if too_large:
+            return too_large
+
         # Get crawler for this session
         crawler = get_or_create_crawler()
 
@@ -1196,37 +1527,53 @@ def resume_crawl_endpoint(crawl_id):
 def delete_crawl_endpoint(crawl_id):
     """Delete a crawl and all associated data"""
     try:
-        user_id = session.get('user_id')
         from src.crawl_db import delete_crawl, get_crawl_by_id
 
-        # Verify ownership
+        # Owners only; a guest sees only the crawls of its own session
         crawl = get_crawl_by_id(crawl_id)
         if not crawl:
             return jsonify({'success': False, 'error': 'Crawl not found'}), 404
 
-        if user_id and crawl.get('user_id') != user_id and session.get('tier') != 'admin':
-            return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+        if not _can_access_crawl(crawl):
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
 
         success = delete_crawl(crawl_id)
+        if success and os.path.isfile(warc_path_for_crawl(crawl_id)):
+            os.remove(warc_path_for_crawl(crawl_id))
         return jsonify({'success': success, 'message': 'Crawl deleted successfully' if success else 'Failed to delete crawl'})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
+
+@app.route('/api/crawls/<int:crawl_id>/warc')
+@login_required
+def download_crawl_warc(crawl_id):
+    """Download the web archive saved during a crawl, for its owner only."""
+    from src.crawl_db import get_crawl_by_id
+    crawl = get_crawl_by_id(crawl_id)
+    if not _can_access_crawl(crawl):
+        return jsonify({'success': False, 'error': 'Crawl not found'}), 404
+
+    path = warc_path_for_crawl(crawl_id)
+    if not os.path.isfile(path):
+        return jsonify({'success': False, 'error': 'This crawl has no web archive'}), 404
+    domain = re.sub(r'[^A-Za-z0-9.-]', '_', crawl.get('base_domain') or 'site')
+    return send_file(path, mimetype='application/warc', as_attachment=True,
+                     download_name=f'librecrawl-{domain}-{crawl_id}.warc.gz')
 
 @app.route('/api/crawls/<int:crawl_id>/archive', methods=['POST'])
 @login_required
 def archive_crawl(crawl_id):
     """Archive crawl (mark as archived but keep data)"""
     try:
-        user_id = session.get('user_id')
         from src.crawl_db import set_crawl_status, get_crawl_by_id
 
-        # Verify ownership
+        # Owners only; a guest sees only the crawls of its own session
         crawl = get_crawl_by_id(crawl_id)
         if not crawl:
             return jsonify({'success': False, 'error': 'Crawl not found'}), 404
 
-        if user_id and crawl.get('user_id') != user_id and session.get('tier') != 'admin':
-            return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+        if not _can_access_crawl(crawl):
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
 
         success = set_crawl_status(crawl_id, 'archived')
         return jsonify({'success': success, 'message': 'Crawl archived successfully' if success else 'Failed to archive crawl'})
@@ -1239,6 +1586,8 @@ def crawl_stats():
     """Get statistics about user's crawls"""
     try:
         user_id = session.get('user_id')
+        # Marketwake: admins see stats across all users' crawls, matching the crawl list
+        is_admin = session.get('tier') == 'admin'
         from src.crawl_db import get_crawl_count, get_database_size_mb
         import sqlite3
 
@@ -1246,24 +1595,131 @@ def crawl_stats():
         conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'users.db'))
         cursor = conn.cursor()
 
-        cursor.execute('''
-            SELECT status, COUNT(*) as count
-            FROM crawls
-            WHERE user_id = ?
-            GROUP BY status
-        ''', (user_id,))
+        if is_admin:
+            cursor.execute('''
+                SELECT status, COUNT(*) as count
+                FROM crawls
+                GROUP BY status
+            ''')
+        else:
+            cursor.execute('''
+                SELECT status, COUNT(*) as count
+                FROM crawls
+                WHERE user_id = ?
+                GROUP BY status
+            ''', (user_id,))
 
         status_counts = {row[0]: row[1] for row in cursor.fetchall()}
         conn.close()
 
         return jsonify({
             'success': True,
-            'total_crawls': get_crawl_count(user_id),
+            'total_crawls': get_crawl_count(user_id, is_admin=is_admin),
             'by_status': status_counts,
             'database_size_mb': get_database_size_mb()
         })
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
+
+COMPARE_MAX_ROWS = 50000
+
+def _can_access_crawl(crawl):
+    """Owners see their crawls; a guest only the crawls of its own session."""
+    if not crawl:
+        return False
+    # Marketwake: admins can open, load, delete, archive, resume, download
+    # and compare any crawl
+    if session.get('tier') == 'admin':
+        return True
+    user_id = session.get('user_id')
+    if user_id:
+        return crawl.get('user_id') == user_id
+    session_id = session.get('session_id')
+    return bool(session_id) and crawl.get('session_id') == session_id
+
+@app.route('/api/crawls/compare')
+@login_required
+def compare_crawls_endpoint():
+    """Diff two saved crawls: ?previous=<id>&current=<id>.
+
+    current defaults to the crawl loaded in this session. format=csv streams
+    every change; JSON returns the summary plus up to COMPARE_MAX_ROWS rows.
+    """
+    from flask import Response
+    from src.crawl_db import get_crawl_by_id, load_compare_rows, load_issue_names
+    from src.core.crawl_compare import compare_crawls, CHANGE_KINDS
+
+    try:
+        previous_id = request.args.get('previous', type=int)
+        current_id = request.args.get('current', type=int)
+        if current_id is None:
+            current_id = get_or_create_crawler().crawl_id
+        if not previous_id or not current_id:
+            return jsonify({'success': False,
+                            'error': 'Pick a saved crawl to compare against the current one'}), 400
+        if previous_id == current_id:
+            return jsonify({'success': False, 'error': 'Pick two different crawls'}), 400
+
+        previous, current = get_crawl_by_id(previous_id), get_crawl_by_id(current_id)
+        if not previous or not current:
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
+        if not _can_access_crawl(previous) or not _can_access_crawl(current):
+            return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+
+        # Issues hidden by the exclusion patterns stay hidden here too
+        exclusion_patterns = get_exclusion_patterns(get_session_settings())
+
+        def issues_for(crawl_id):
+            issues = load_issue_names(crawl_id)
+            if not exclusion_patterns:
+                return issues
+            return [i for i in issues
+                    if not issue_matches_exclusion({'url': i[0]}, exclusion_patterns)]
+
+        diff = compare_crawls(load_compare_rows(previous_id), load_compare_rows(current_id),
+                              issues_for(previous_id), issues_for(current_id))
+
+        def describe(crawl):
+            return {'id': crawl['id'], 'base_url': crawl.get('base_url'),
+                    'started_at': crawl.get('started_at'), 'status': crawl.get('status'),
+                    'urls_crawled': crawl.get('urls_crawled')}
+
+        if request.args.get('format') == 'csv':
+            labels = dict(CHANGE_KINDS)
+
+            def generate():
+                out = StringIO()
+                writer = csv.writer(out)
+                writer.writerow(['url', 'change', 'previous', 'current'])
+                for change in diff['changes']:
+                    writer.writerow([change['url'], labels.get(change['change'], change['change']),
+                                     change['previous'], change['current']])
+                    if out.tell() > 65536:
+                        yield out.getvalue()
+                        out.seek(0)
+                        out.truncate()
+                yield out.getvalue()
+
+            filename = f'librecrawl_compare_{previous_id}_vs_{current_id}.csv'
+            return Response(generate(), mimetype='text/csv',
+                            headers={'Content-Disposition': f'attachment; filename={filename}'})
+
+        changes = diff['changes']
+        return jsonify({
+            'success': True,
+            'previous': describe(previous),
+            'current': describe(current),
+            'summary': diff['summary'],
+            'issue_changes': diff['issue_changes'],
+            'change_kinds': [{'key': k, 'label': label} for k, label in CHANGE_KINDS],
+            'changes': changes[:COMPARE_MAX_ROWS],
+            'truncated': len(changes) > COMPARE_MAX_ROWS,
+            'total_changes': len(changes),
+        })
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/export_stream')
 @login_required
@@ -1300,6 +1756,18 @@ def export_stream():
                     mimetype='application/json',
                     headers={'Content-Disposition': f'attachment; filename=librecrawl_links_{timestamp}.json'}
                 )
+            elif export_format == 'xml':
+                return Response(
+                    _stream_links_xml(links),
+                    mimetype='application/xml',
+                    headers={'Content-Disposition': f'attachment; filename=librecrawl_links_{timestamp}.xml'}
+                )
+            elif export_format == 'xlsx':
+                return Response(
+                    _links_xlsx(links),
+                    mimetype=XLSX_MIMETYPE,
+                    headers={'Content-Disposition': f'attachment; filename=librecrawl_links_{timestamp}.xlsx'}
+                )
             else:
                 return Response(
                     _stream_links_csv(links),
@@ -1322,11 +1790,74 @@ def export_stream():
                     mimetype='application/json',
                     headers={'Content-Disposition': f'attachment; filename=librecrawl_issues_{timestamp}.json'}
                 )
+            elif export_format == 'xml':
+                return Response(
+                    _stream_issues_xml(issues),
+                    mimetype='application/xml',
+                    headers={'Content-Disposition': f'attachment; filename=librecrawl_issues_{timestamp}.xml'}
+                )
+            elif export_format == 'xlsx':
+                return Response(
+                    _issues_xlsx(issues),
+                    mimetype=XLSX_MIMETYPE,
+                    headers={'Content-Disposition': f'attachment; filename=librecrawl_issues_{timestamp}.xlsx'}
+                )
             else:
                 return Response(
                     _stream_issues_csv(issues),
                     mimetype='text/csv',
                     headers={'Content-Disposition': f'attachment; filename=librecrawl_issues_{timestamp}.csv'}
+                )
+
+        elif data_type == 'ngrams':
+            n = request.args.get('n', 1, type=int)
+            filter_type = request.args.get('filter', '').strip()
+            url_filter = request.args.get('url', '').strip()
+            urls = filter_crawl_urls(crawler.crawl_results, filter_type)
+            selected = [u['url'] for u in urls if not url_filter or u.get('url') == url_filter]
+            links = crawler.link_manager.all_links if crawler.link_manager else []
+            rows = NgramAnalyzer().aggregate(urls, links, selected, n)
+
+            if export_format == 'json':
+                return Response(
+                    json.dumps({'export_date': time.strftime('%Y-%m-%d %H:%M:%S'), 'ngrams': rows}),
+                    mimetype='application/json',
+                    headers={'Content-Disposition': f'attachment; filename=librecrawl_ngrams_{timestamp}.json'}
+                )
+            elif export_format == 'xml':
+                root = ET.Element('librecrawl_ngrams')
+                root.set('export_date', time.strftime('%Y-%m-%d %H:%M:%S'))
+                root.set('total_ngrams', str(len(rows)))
+                for row in rows:
+                    item = ET.SubElement(root, 'ngram')
+                    for field in NGRAM_EXPORT_FIELDS:
+                        value = ET.SubElement(item, field)
+                        value.text = str(row.get(field, ''))
+                return Response(
+                    ET.tostring(root, encoding='utf-8'),
+                    mimetype='application/xml',
+                    headers={'Content-Disposition': f'attachment; filename=librecrawl_ngrams_{timestamp}.xml'}
+                )
+            elif export_format == 'xlsx':
+                return Response(
+                    _build_xlsx(
+                        'N-Grams',
+                        NGRAM_EXPORT_FIELDS,
+                        ([row.get(f, '') for f in NGRAM_EXPORT_FIELDS] for row in rows)
+                    ),
+                    mimetype=XLSX_MIMETYPE,
+                    headers={'Content-Disposition': f'attachment; filename=librecrawl_ngrams_{timestamp}.xlsx'}
+                )
+            else:
+                output = StringIO()
+                writer = csv.DictWriter(output, fieldnames=NGRAM_EXPORT_FIELDS)
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({f: row.get(f, '') for f in NGRAM_EXPORT_FIELDS})
+                return Response(
+                    output.getvalue(),
+                    mimetype='text/csv',
+                    headers={'Content-Disposition': f'attachment; filename=librecrawl_ngrams_{timestamp}.csv'}
                 )
 
         else:
@@ -1340,6 +1871,9 @@ def export_stream():
             if not regular_fields:
                 return jsonify({'success': False, 'error': 'No fields selected'}), 400
 
+            urls, regular_fields = flatten_custom_extraction(
+                urls, regular_fields, join=export_format != 'json')
+
             if export_format == 'json':
                 return Response(
                     _stream_urls_json(urls, regular_fields),
@@ -1351,6 +1885,12 @@ def export_stream():
                     _stream_urls_xml(urls, regular_fields),
                     mimetype='application/xml',
                     headers={'Content-Disposition': f'attachment; filename=librecrawl_export_{timestamp}.xml'}
+                )
+            elif export_format == 'xlsx':
+                return Response(
+                    _urls_xlsx(urls, regular_fields),
+                    mimetype=XLSX_MIMETYPE,
+                    headers={'Content-Disposition': f'attachment; filename=librecrawl_export_{timestamp}.xlsx'}
                 )
             else:
                 return Response(
@@ -1391,6 +1931,77 @@ def _format_csv_value(value, field):
     elif isinstance(value, (dict, list)):
         return str(value)
     return value
+
+
+XLSX_MIMETYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+_XLSX_CELL_LIMIT = 32767  # Excel's per-cell character limit
+
+
+def _xlsx_cell(value):
+    """Coerce an export value into something openpyxl will accept."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    text = ILLEGAL_CHARACTERS_RE.sub('', str(value))
+    return text[:_XLSX_CELL_LIMIT]
+
+
+def _build_xlsx(sheet_title, headers, rows):
+    """Build an .xlsx workbook in memory: one sheet, a header row, then `rows`
+    (iterables of cell values). Write-only mode streams rows to a temp file,
+    so memory stays flat for large crawls."""
+    from openpyxl import Workbook
+    workbook = Workbook(write_only=True)
+    sheet = workbook.create_sheet(title=sheet_title)
+    sheet.append(list(headers))
+    for row in rows:
+        sheet.append([_xlsx_cell(v) for v in row])
+    buffer = BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+LINK_EXPORT_FIELDS = ['source_url', 'target_url', 'anchor_text', 'is_internal', 'target_domain', 'target_status', 'placement']
+ISSUE_EXPORT_FIELDS = ['url', 'type', 'category', 'issue', 'details']
+
+
+def _link_export_row(link):
+    return {
+        'source_url': link.get('source_url', ''),
+        'target_url': link.get('target_url', ''),
+        'anchor_text': link.get('anchor_text', ''),
+        'is_internal': 'Yes' if link.get('is_internal') else 'No',
+        'target_domain': link.get('target_domain', ''),
+        'target_status': link['target_status'] if link.get('target_status') is not None else 'Not crawled',
+        'placement': link.get('placement', 'body')
+    }
+
+
+def _issue_export_row(issue):
+    return {
+        'url': issue.get('url', ''),
+        'type': issue.get('type', ''),
+        'category': issue.get('category', ''),
+        'issue': issue.get('issue', ''),
+        'details': str(issue.get('details', ''))
+    }
+
+
+def _urls_xlsx(urls, fields):
+    return _build_xlsx('URLs', fields,
+                       ([_format_csv_value(u.get(f, ''), f) for f in fields] for u in urls))
+
+
+def _links_xlsx(links):
+    return _build_xlsx('Links', LINK_EXPORT_FIELDS,
+                       ([_link_export_row(l)[f] for f in LINK_EXPORT_FIELDS] for l in links))
+
+
+def _issues_xlsx(issues):
+    return _build_xlsx('Issues', ISSUE_EXPORT_FIELDS,
+                       ([_issue_export_row(i)[f] for f in ISSUE_EXPORT_FIELDS] for i in issues))
 
 
 def _stream_urls_csv(urls, fields):
@@ -1441,26 +2052,43 @@ def _stream_urls_xml(urls, fields):
     yield '</librecrawl_export>\n'
 
 
+def _stream_records_xml(root_tag, list_tag, item_tag, total_attr, total, records, fields):
+    """Generator yielding an XML document of flat records, one element per field
+    (same shape as _stream_urls_xml)."""
+    yield '<?xml version="1.0" encoding="UTF-8"?>\n'
+    yield f'<{root_tag} export_date="{time.strftime("%Y-%m-%d %H:%M:%S")}" {total_attr}="{total}">\n'
+    yield f'  <{list_tag}>\n'
+    for record in records:
+        yield f'    <{item_tag}>\n'
+        for field in fields:
+            escaped = str(record.get(field, '')).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            yield f'      <{field}>{escaped}</{field}>\n'
+        yield f'    </{item_tag}>\n'
+    yield f'  </{list_tag}>\n'
+    yield f'</{root_tag}>\n'
+
+
+def _stream_links_xml(links):
+    return _stream_records_xml('librecrawl_links', 'links', 'link', 'total_links', len(links),
+                               (_link_export_row(link) for link in links), LINK_EXPORT_FIELDS)
+
+
+def _stream_issues_xml(issues):
+    return _stream_records_xml('librecrawl_issues', 'issues', 'issue', 'total_issues', len(issues),
+                               (_issue_export_row(issue) for issue in issues), ISSUE_EXPORT_FIELDS)
+
+
 def _stream_links_csv(links):
     """Generator that yields link CSV rows one at a time"""
-    fieldnames = ['source_url', 'target_url', 'anchor_text', 'is_internal', 'target_domain', 'target_status', 'placement']
     output = StringIO()
-    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer = csv.DictWriter(output, fieldnames=LINK_EXPORT_FIELDS)
     writer.writeheader()
     yield output.getvalue()
     output.truncate(0)
     output.seek(0)
 
     for link in links:
-        writer.writerow({
-            'source_url': link.get('source_url', ''),
-            'target_url': link.get('target_url', ''),
-            'anchor_text': link.get('anchor_text', ''),
-            'is_internal': 'Yes' if link.get('is_internal') else 'No',
-            'target_domain': link.get('target_domain', ''),
-            'target_status': link['target_status'] if link.get('target_status') is not None else 'Not crawled',
-            'placement': link.get('placement', 'body')
-        })
+        writer.writerow(_link_export_row(link))
         yield output.getvalue()
         output.truncate(0)
         output.seek(0)
@@ -1488,22 +2116,15 @@ def _stream_links_json(links):
 
 def _stream_issues_csv(issues):
     """Generator that yields issue CSV rows one at a time"""
-    fieldnames = ['url', 'type', 'category', 'issue', 'details']
     output = StringIO()
-    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer = csv.DictWriter(output, fieldnames=ISSUE_EXPORT_FIELDS)
     writer.writeheader()
     yield output.getvalue()
     output.truncate(0)
     output.seek(0)
 
     for issue in issues:
-        writer.writerow({
-            'url': issue.get('url', ''),
-            'type': issue.get('type', ''),
-            'category': issue.get('category', ''),
-            'issue': issue.get('issue', ''),
-            'details': str(issue.get('details', ''))
-        })
+        writer.writerow(_issue_export_row(issue))
         yield output.getvalue()
         output.truncate(0)
         output.seek(0)
@@ -1599,6 +2220,14 @@ def export_data():
                 issues_content = generate_issues_json_export(issues)
                 issues_mimetype = 'application/json'
                 issues_filename = f'librecrawl_issues_{int(time.time())}.json'
+            elif export_format == 'xml':
+                issues_content = ''.join(_stream_issues_xml(issues))
+                issues_mimetype = 'application/xml'
+                issues_filename = f'librecrawl_issues_{int(time.time())}.xml'
+            elif export_format == 'xlsx':
+                issues_content = base64.b64encode(_issues_xlsx(issues)).decode('ascii')
+                issues_mimetype = XLSX_MIMETYPE
+                issues_filename = f'librecrawl_issues_{int(time.time())}.xlsx'
             else:
                 issues_content = generate_issues_csv_export(issues)
                 issues_mimetype = 'text/csv'
@@ -1607,7 +2236,8 @@ def export_data():
             files_to_export.append({
                 'content': issues_content,
                 'mimetype': issues_mimetype,
-                'filename': issues_filename
+                'filename': issues_filename,
+                **({'encoding': 'base64'} if export_format == 'xlsx' else {})
             })
 
         # Generate links export if requested
@@ -1620,6 +2250,14 @@ def export_data():
                 links_content = generate_links_json_export(links)
                 links_mimetype = 'application/json'
                 links_filename = f'librecrawl_links_{int(time.time())}.json'
+            elif export_format == 'xml':
+                links_content = ''.join(_stream_links_xml(links))
+                links_mimetype = 'application/xml'
+                links_filename = f'librecrawl_links_{int(time.time())}.xml'
+            elif export_format == 'xlsx':
+                links_content = base64.b64encode(_links_xlsx(links)).decode('ascii')
+                links_mimetype = XLSX_MIMETYPE
+                links_filename = f'librecrawl_links_{int(time.time())}.xlsx'
             else:
                 links_content = generate_links_csv_export(links)
                 links_mimetype = 'text/csv'
@@ -1628,11 +2266,14 @@ def export_data():
             files_to_export.append({
                 'content': links_content,
                 'mimetype': links_mimetype,
-                'filename': links_filename
+                'filename': links_filename,
+                **({'encoding': 'base64'} if export_format == 'xlsx' else {})
             })
 
         # Generate regular export if there are regular fields
         if regular_fields:
+            urls, regular_fields = flatten_custom_extraction(
+                urls, regular_fields, join=export_format != 'json')
             if export_format == 'csv':
                 regular_content = generate_csv_export(urls, regular_fields)
                 regular_mimetype = 'text/csv'
@@ -1645,13 +2286,18 @@ def export_data():
                 regular_content = generate_xml_export(urls, regular_fields)
                 regular_mimetype = 'application/xml'
                 regular_filename = f'librecrawl_export_{int(time.time())}.xml'
+            elif export_format == 'xlsx':
+                regular_content = base64.b64encode(_urls_xlsx(urls, regular_fields)).decode('ascii')
+                regular_mimetype = XLSX_MIMETYPE
+                regular_filename = f'librecrawl_export_{int(time.time())}.xlsx'
             else:
                 return jsonify({'success': False, 'error': 'Unsupported export format'})
 
             files_to_export.append({
                 'content': regular_content,
                 'mimetype': regular_mimetype,
-                'filename': regular_filename
+                'filename': regular_filename,
+                **({'encoding': 'base64'} if export_format == 'xlsx' else {})
             })
 
         # Handle special case where only special fields are selected but no data
@@ -1748,9 +2394,9 @@ def main():
     print("=" * 60)
     print("LibreCrawl - SEO Spider")
     print("=" * 60)
-    print(f"\n🚀 Server starting on http://0.0.0.0:5000")
-    print(f"🌐 Access from browser: http://localhost:5000")
-    print(f"📱 Access from network: http://<your-ip>:5000")
+    print(f"\n🚀 Server starting on http://0.0.0.0:{PORT}")
+    print(f"🌐 Access from browser: http://localhost:{PORT}")
+    print(f"📱 Access from network: http://<your-ip>:{PORT}")
     print(f"\n✨ Multi-tenancy enabled - each browser session is isolated")
     print(f"💾 Settings stored in browser localStorage")
     print(f"\nPress Ctrl+C to stop the server\n")
@@ -1759,16 +2405,16 @@ def main():
     # Open browser in a separate thread after short delay
     def open_browser():
         time.sleep(1.5)  # Wait for Flask to start
-        webbrowser.open('http://localhost:5000')
+        webbrowser.open(f'http://localhost:{PORT}')
 
     browser_thread = threading.Thread(target=open_browser, daemon=True)
     browser_thread.start()
 
     # Run Flask server with Waitress (production-grade WSGI server)
     from waitress import serve
-    print("Starting LibreCrawl on http://localhost:5000")
+    print(f"Starting LibreCrawl on http://localhost:{PORT}")
     print("Using Waitress WSGI server with multi-threading support")
-    serve(app, host='0.0.0.0', port=5000, threads=8)
+    serve(app, host='0.0.0.0', port=PORT, threads=8)
 
 if __name__ == '__main__':
     main()
