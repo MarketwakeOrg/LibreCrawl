@@ -78,20 +78,20 @@ class SettingsManager:
         """Get fresh default settings"""
         return {
             # Crawler settings
-            'maxDepth': 3,
-            'maxUrls': 5000000,
+            'maxDepth': 10,
+            'maxUrls': 50000,
             'crawlDelay': 1,
             'followRedirects': True,
             'crawlExternalLinks': False,
             'archiveWarc': False,
 
             # Request settings
-            'userAgent': 'LibreCrawl/1.0 (Web Crawler)',
+            'userAgent': 'MarketwakeCrawler/1.0 (+https://marketwake.com)',
             'timeout': 10,
             'retries': 3,
             'acceptLanguage': 'en-US,en;q=0.9',
             'respectRobotsTxt': True,
-            'allowCookies': True,
+            'allowCookies': False,
             'discoverSitemaps': True,
             'enablePageSpeed': False,
             'googleApiKey': '',
@@ -127,7 +127,7 @@ class SettingsManager:
             'jsTimeout': 30,
             'jsBrowser': 'chromium',
             'jsHeadless': True,
-            'jsUserAgent': 'LibreCrawl/1.0 (Web Crawler with JavaScript)',
+            'jsUserAgent': 'MarketwakeCrawler/1.0 (+https://marketwake.com; JavaScript)',
             'jsViewportWidth': 1920,
             'jsViewportHeight': 1080,
             'jsMaxConcurrentPages': 3,

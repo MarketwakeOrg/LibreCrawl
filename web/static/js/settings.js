@@ -2,20 +2,20 @@
 let currentSettings = {};
 let defaultSettings = {
     // Crawler settings
-    maxDepth: 3,
-    maxUrls: 5000000,
+    maxDepth: 10,
+    maxUrls: 50000,
     crawlDelay: 1,
     followRedirects: true,
     crawlExternalLinks: false,
     archiveWarc: false,
 
     // Request settings
-    userAgent: 'LibreCrawl/1.0 (Web Crawler)',
+    userAgent: 'MarketwakeCrawler/1.0 (+https://marketwake.com)',
     timeout: 10,
     retries: 3,
     acceptLanguage: 'en-US,en;q=0.9',
     respectRobotsTxt: true,
-    allowCookies: true,
+    allowCookies: false,
     discoverSitemaps: true,
     enablePageSpeed: false,
     googleApiKey: '',
@@ -51,7 +51,7 @@ let defaultSettings = {
     jsTimeout: 30,
     jsBrowser: 'chromium',
     jsHeadless: true,
-    jsUserAgent: 'LibreCrawl/1.0 (Web Crawler with JavaScript)',
+    jsUserAgent: 'MarketwakeCrawler/1.0 (+https://marketwake.com; JavaScript)',
     jsViewportWidth: 1920,
     jsViewportHeight: 1080,
     jsMaxConcurrentPages: 3,
