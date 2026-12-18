@@ -710,6 +710,49 @@ body {
     table-layout: fixed;
 }
 
+/* Marketwake: the Overview table has about 20 columns. Squeezed into the
+   window width they were a few characters wide and unreadable, so give
+   each column a readable width and let the table scroll sideways inside
+   .table-container (which already has overflow: auto). Hidden columns
+   take no space, and a column dragged wider widens the table. With
+   table-layout: fixed the table is as wide as the larger of its width and
+   the sum of its column widths, so the 1px width lets the columns set it
+   while min-width keeps it filling the window when few are shown. */
+#overviewTable {
+    width: 1px;
+    min-width: 100%;
+}
+
+#overviewTable th {
+    width: 130px;
+}
+
+#overviewTable th[data-col="url"] {
+    width: 360px;
+}
+
+#overviewTable th[data-col="title"],
+#overviewTable th[data-col="meta_description"] {
+    width: 280px;
+}
+
+#overviewTable th[data-col="h1"],
+#overviewTable th[data-col="indexability_status"] {
+    width: 220px;
+}
+
+#overviewTable th[data-col="agent_tools"],
+#overviewTable th[data-col="indexability"],
+#overviewTable th[data-col="links"],
+#overviewTable th[data-col="response_time"] {
+    width: 170px;
+}
+
+#overviewTable th[data-col="status_code"],
+#overviewTable th[data-col="javascript_rendered"] {
+    width: 100px;
+}
+
 .data-table th {
     background: rgba(124, 58, 237, 0.12);
     padding: 14px 18px;
