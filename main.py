@@ -407,6 +407,22 @@ def flatten_custom_extraction(urls, fields, join=True):
     return [row(u) for u in urls], new_fields
 
 
+def format_agent_tools(value):
+    """Marketwake: agent_tools as a short export string, e.g.
+    "3 tools (2 form, 1 script)", or empty when the page has none."""
+    if not isinstance(value, dict):
+        return ''
+    tools = [t for t in (value.get('tools') or []) if isinstance(t, dict)]
+    if not tools:
+        return 'script registers tools (names not read)' if value.get('script_registration') else ''
+    counts = {}
+    for tool in tools:
+        source = tool.get('source') or 'other'
+        counts[source] = counts.get(source, 0) + 1
+    parts = ', '.join(f'{n} {source}' for source, n in counts.items())
+    return f"{len(tools)} tool{'s' if len(tools) != 1 else ''} ({parts})"
+
+
 def generate_csv_export(urls, fields):
     """Generate CSV export content"""
     output = StringIO()
@@ -434,6 +450,8 @@ def generate_csv_export(urls, fields):
                 row[field] = f"{len(value)} tags" if value else ''
             elif field == 'json_ld' and isinstance(value, list):
                 row[field] = f"{len(value)} scripts" if value else ''
+            elif field == 'agent_tools':  # Marketwake
+                row[field] = format_agent_tools(value)
             elif field == 'images' and isinstance(value, list):
                 row[field] = f"{len(value)} images" if value else ''
             elif field == 'internal_links' and isinstance(value, (int, float)):
@@ -1920,6 +1938,8 @@ def _format_csv_value(value, field):
         return f"{len(value)} tags" if value else ''
     elif field == 'json_ld' and isinstance(value, list):
         return f"{len(value)} scripts" if value else ''
+    elif field == 'agent_tools':  # Marketwake
+        return format_agent_tools(value)
     elif field == 'images' and isinstance(value, list):
         return f"{len(value)} images" if value else ''
     elif field == 'internal_links' and isinstance(value, (int, float)):

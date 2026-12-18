@@ -9,6 +9,8 @@ import time
 from datetime import datetime
 from contextlib import contextmanager
 
+from src.core.seo_extractor import empty_agent_tools
+
 # Database file location (same as auth database) - stored in data/ for Docker volume persistence
 import os
 DB_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'users.db')
@@ -171,6 +173,12 @@ def init_crawl_tables():
         # Migration: custom_extraction, JSON {rule name: [values]}
         try:
             cursor.execute('ALTER TABLE crawled_urls ADD COLUMN custom_extraction TEXT')
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+
+        # Marketwake: migration: agent_tools, JSON WebMCP agent readiness data
+        try:
+            cursor.execute('ALTER TABLE crawled_urls ADD COLUMN agent_tools TEXT')
         except sqlite3.OperationalError:
             pass  # Column already exists
 
@@ -380,7 +388,9 @@ def save_url_batch(crawl_id, urls):
                     url_data.get('link_check_only', False),
                     (json.dumps(url_data['custom_extraction'])
                      if url_data.get('custom_extraction') is not None else None),
-                    _analysis_json(url_data)
+                    _analysis_json(url_data),
+                    # Marketwake: WebMCP agent readiness
+                    json.dumps(url_data.get('agent_tools', {}))
                 )
                 rows.append(row)
 
@@ -393,8 +403,9 @@ def save_url_batch(crawl_id, urls):
                     meta_tags, og_tags, twitter_tags, json_ld, analytics, images,
                     hreflang, schema_org, redirects, linked_from,
                     external_links, internal_links, response_time, javascript_rendered,
-                    error_type, render_time, link_check_only, custom_extraction, analysis
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_type, render_time, link_check_only, custom_extraction, analysis,
+                    agent_tools
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', rows)
 
             print(f"Saved {len(urls)} URLs to database for crawl {crawl_id}")
@@ -809,12 +820,19 @@ def load_crawled_urls(crawl_id, limit=None, offset=0):
                 # Parse JSON fields
                 for field in ['h2', 'h3', 'meta_tags', 'og_tags', 'twitter_tags',
                              'json_ld', 'analytics', 'images', 'hreflang',
-                             'schema_org', 'redirects', 'linked_from', 'heading_texts']:
+                             'schema_org', 'redirects', 'linked_from', 'heading_texts',
+                             'agent_tools']:
                     if url_data.get(field):
                         try:
                             url_data[field] = json.loads(url_data[field])
                         except:
                             url_data[field] = []
+
+                # Marketwake: rows saved before agent_tools existed (NULL), or
+                # without it, read as the empty default
+                if not isinstance(url_data.get('agent_tools'), dict) or \
+                        'tools' not in url_data['agent_tools']:
+                    url_data['agent_tools'] = empty_agent_tools()
 
                 # Rows saved without extraction rules keep no key
                 extraction = url_data.pop('custom_extraction', None)
