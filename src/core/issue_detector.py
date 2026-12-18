@@ -113,6 +113,8 @@ class IssueDetector:
         self._check_accessibility_issues(result, issues)
         self._check_social_media_issues(result, issues)
         self._check_structured_data_issues(result, issues)
+        # Marketwake: WebMCP tools offered to AI agents
+        self._check_agent_readiness_issues(result, issues)
         self._check_performance_issues(result, issues)
         self._check_indexability_issues(result, issues)
         self._check_broken_image_issues(result, issues)
@@ -435,6 +437,74 @@ class IssueDetector:
                 'issue': 'No Structured Data',
                 'details': 'Page has no JSON-LD or Schema.org markup'
             })
+
+    def _check_agent_readiness_issues(self, result, issues):
+        """Marketwake: WebMCP tools the page offers to AI agents.
+
+        Pages without tools get no issue: most of the web has none, and a
+        sitewide flood would bury real issues.
+        """
+        url = result.get('url', '')
+        agent = result.get('agent_tools')
+        if not isinstance(agent, dict):
+            return
+        tools = [t for t in (agent.get('tools') or []) if isinstance(t, dict)]
+        if not tools and not agent.get('script_registration'):
+            return
+
+        for tool in tools:
+            name = tool.get('name', '')
+            if tool.get('risk') == 'high':
+                why = ', '.join(tool.get('risk_reasons') or []) or 'risky action'
+                if tool.get('source') == 'form' and tool.get('autosubmit'):
+                    issues.append({
+                        'url': url,
+                        'type': 'error',
+                        'category': 'Agent Readiness',
+                        'issue': 'Agent tool autosubmits a risky form',
+                        'details': f'"{name}" lets an agent submit without the user confirming ({why})'
+                    })
+                else:
+                    issues.append({
+                        'url': url,
+                        'type': 'error',
+                        'category': 'Agent Readiness',
+                        'issue': 'Unsafe agent tool',
+                        'details': f'"{name}" exposes a risky action to agents ({why})'
+                    })
+            if tool.get('source') != 'form':
+                continue
+            if not (tool.get('description') or '').strip():
+                issues.append({
+                    'url': url,
+                    'type': 'warning',
+                    'category': 'Agent Readiness',
+                    'issue': 'Agent tool missing description',
+                    'details': f'"{name}" has no tooldescription; agents pick tools by their description'
+                })
+            missing = [p.get('name', '') for p in (tool.get('params') or [])
+                       if isinstance(p, dict) and not p.get('has_description')]
+            if missing:
+                issues.append({
+                    'url': url,
+                    'type': 'warning',
+                    'category': 'Agent Readiness',
+                    'issue': 'Tool parameters missing descriptions',
+                    'details': f'"{name}": {", ".join(missing)}'
+                })
+
+        if tools:
+            names = ', '.join(t.get('name', '') for t in tools)
+            details = f'{len(tools)} tool{"s" if len(tools) != 1 else ""}: {names}'
+        else:
+            details = 'A script registers tools, but their names could not be read'
+        issues.append({
+            'url': url,
+            'type': 'info',
+            'category': 'Agent Readiness',
+            'issue': 'Agent tools found',
+            'details': details
+        })
 
     def _check_performance_issues(self, result, issues):
         """Check for performance issues"""

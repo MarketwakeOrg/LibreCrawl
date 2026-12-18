@@ -63,6 +63,8 @@ const TABLE_COLUMNS = {
         { key: 'analytics', label: 'Analytics', sortable: true },
         { key: 'og_tags', label: 'OG Tags', sortable: true },
         { key: 'json_ld', label: 'JSON-LD', sortable: true },
+        // Marketwake: WebMCP tools offered to AI agents, sorted by count
+        { key: 'agent_tools', label: 'Agent tools', sortable: true },
         { key: 'links', label: 'Links (Int/Ext)', sortable: true },
         { key: 'images', label: 'Images', sortable: true },
         { key: 'javascript_rendered', label: 'JS', sortable: true },
@@ -989,6 +991,7 @@ function rawOverviewValue(urlData, key) {
         case 'analytics': return formatAnalyticsInfo(urlData.analytics || {});
         case 'og_tags': return Object.keys(urlData.og_tags || {}).length;
         case 'json_ld': return (urlData.json_ld || []).length;
+        case 'agent_tools': return agentTools(urlData).length;
         case 'links': return Number(urlData.internal_links || 0) + Number(urlData.external_links || 0);
         case 'images': return (urlData.images || []).length;
         case 'javascript_rendered': return urlData.javascript_rendered ? 1 : 0;
@@ -1038,6 +1041,34 @@ function rawColumnValue(tableName, urlData, key) {
     return rawUrlValue(urlData, key);
 }
 
+// Marketwake: WebMCP agent readiness. Rows from older crawls have no
+// agent_tools and read as having no tools.
+function agentTools(urlData) {
+    const tools = (urlData.agent_tools || {}).tools;
+    return Array.isArray(tools) ? tools : [];
+}
+
+function formatAgentTools(urlData) {
+    const tools = agentTools(urlData);
+    if (!tools.length) {
+        return (urlData.agent_tools || {}).script_registration ? 'script (names not read)' : '';
+    }
+    const counts = {};
+    tools.forEach(tool => { counts[tool.source || 'other'] = (counts[tool.source || 'other'] || 0) + 1; });
+    const parts = Object.entries(counts).map(([source, n]) => `${n} ${source}`).join(', ');
+    return `${tools.length} tool${tools.length === 1 ? '' : 's'} (${parts})`;
+}
+
+function agentToolFlags(tool) {
+    const flags = [];
+    if (tool.risk === 'high') flags.push(`high risk: ${(tool.risk_reasons || []).join(', ') || 'risky action'}`);
+    if (tool.autosubmit) flags.push('autosubmit');
+    if (tool.source === 'form' && !(tool.description || '').trim()) flags.push('no description');
+    const missing = (tool.params || []).filter(p => !p.has_description).map(p => p.name);
+    if (missing.length) flags.push(`params without description: ${missing.join(', ')}`);
+    return flags;
+}
+
 function displayColumnValue(tableName, urlData, key) {
     const raw = rawColumnValue(tableName, urlData, key);
 
@@ -1047,6 +1078,7 @@ function displayColumnValue(tableName, urlData, key) {
         }
         if (key === 'og_tags') return raw ? `${raw} tags` : '';
         if (key === 'json_ld') return raw ? `${raw} scripts` : '';
+        if (key === 'agent_tools') return formatAgentTools(urlData);
         if (key === 'links') {
             return `${urlData.internal_links || 0}/${urlData.external_links || 0}`;
         }
@@ -3053,6 +3085,27 @@ function showUrlDetails(url) {
                                 <div class="details-subsection">
                                     <h5>JSON-LD Data:</h5>
                                     <pre class="json-preview">${escapeHtml(JSON.stringify(urlData.json_ld, null, 2))}</pre>
+                                </div>
+                            ` : ''}
+                        </div>
+
+                        <div class="details-section">
+                            <h4>🤖 Agent tools</h4>
+                            <div class="details-grid">
+                                <div><strong>Tools:</strong> ${escapeHtml(formatAgentTools(urlData) || 'None')}</div>
+                                <div><strong>Forms without tools:</strong> ${(urlData.agent_tools || {}).forms_without_tools || 0} of ${(urlData.agent_tools || {}).forms_total || 0}</div>
+                                <div><strong>Schema actions:</strong> ${escapeHtml(((urlData.agent_tools || {}).schema_actions || []).join(', ') || 'None')}</div>
+                            </div>
+                            ${agentTools(urlData).length > 0 ? `
+                                <div class="details-subsection">
+                                    <ul style="list-style: none; padding: 0; margin: 0;">
+                                        ${agentTools(urlData).map(tool => `
+                                            <li style="padding: 5px 0;">
+                                                <strong>${escapeHtml(tool.name || '')}</strong> (${escapeHtml(tool.source || '')})${tool.description ? `: ${escapeHtml(tool.description)}` : ''}
+                                                ${agentToolFlags(tool).length ? `<div style="color: #9ca3af;">${escapeHtml(agentToolFlags(tool).join('; '))}</div>` : ''}
+                                            </li>
+                                        `).join('')}
+                                    </ul>
                                 </div>
                             ` : ''}
                         </div>

@@ -1405,6 +1405,8 @@ class WebCrawler:
                 self.seo_extractor.extract_link_counts(soup, result, self.base_domain)
                 self.seo_extractor.extract_hreflang(soup, result)
                 self.seo_extractor.extract_schema_org(soup, result)
+                # Marketwake: WebMCP agent readiness (detect and report only)
+                self.seo_extractor.extract_agent_tools(soup, response.text, result, final_url)
                 self._apply_custom_extraction(soup, response.content, result)
 
                 # Collect all links (returns only the ones new to this crawl)
@@ -1540,6 +1542,8 @@ class WebCrawler:
             self.seo_extractor.extract_link_counts(soup, result, self.base_domain)
             self.seo_extractor.extract_hreflang(soup, result)
             self.seo_extractor.extract_schema_org(soup, result)
+            # Marketwake: WebMCP agent readiness (detect and report only)
+            self.seo_extractor.extract_agent_tools(soup, html_content, result, final_url)
             self._apply_custom_extraction(soup, html_content, result)
             _apply_header_canonicals(result, timing.get('link_header', ''))
 

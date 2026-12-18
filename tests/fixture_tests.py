@@ -20,6 +20,10 @@ means a real regression rather than a flaky expectation:
      image HEAD checks
   5. the event journal never announces an update before the row it refers to,
      and never repeats a row, even while a client polls during the crawl
+  6. (Marketwake) WebMCP agent tools on forms, inline scripts and structured
+     data are detected and classed by risk, raise only the Agent Readiness
+     issues that apply, and pages without tools (older crawls too) read as
+     the empty default with no issue
 """
 import http.server
 import os
@@ -2102,6 +2106,102 @@ def test_redirect_responses_and_temporary_flag():
     result('redirect followed: a 301 hop is not flagged as temporary', not temp_issues([301]))
 
 
+def test_agent_readiness_detection():
+    """Marketwake: WebMCP tools are detected and reported, never called."""
+    import json
+    import tempfile
+    os.environ.setdefault('LOCAL_MODE', 'true')
+    import main as app_module
+    from src import crawl_db
+    from src.core.seo_extractor import empty_agent_tools
+
+    site = BASE_PORT + 50
+    hits = []
+    tools_page = html(
+        '<form toolname="search_products" tooldescription="Search the catalog" action="/search">'
+        '<input name="q" toolparamdescription="Search words"><input name="category">'
+        '<input type="submit" value="Go"></form>'
+        '<form toolname="place_order" tooldescription="Places an order" toolautosubmit action="/checkout">'
+        '<input name="sku" toolparamdescription="Product code"></form>'
+        '<form action="/contact"><input name="email"><textarea name="message"></textarea></form>'
+        '<script>navigator.modelContext.registerTool({ name: "get_pricing", '
+        'description: "Price for a product", execute: async () => ({}) });</script>'
+        '<script type="application/ld+json">{"@context": "https://schema.org", "@graph": [{"@type": "WebAPI", '
+        '"name": "Store API", "potentialAction": [{"@type": "Action", "name": "get_pricing"}]}]}</script>'
+        '<a href="/plain">plain</a>')
+    srv = serve(make_handler({'/': tools_page, '/plain': html('<p>No tools here.</p>')},
+                             hits=hits), site)
+    base = f'http://127.0.0.1:{site}'
+    try:
+        crawler = crawl(base + '/')
+        rows = {r['url']: r for r in crawler.crawl_results}
+        agent = rows.get(base + '/', {}).get('agent_tools') or {}
+        got = [(t['name'], t['source'], t['risk'], t['autosubmit']) for t in agent.get('tools', [])]
+        result('agent tools: two form tools and one script tool, classed by risk',
+               got == [('search_products', 'form', 'low', False),
+                       ('place_order', 'form', 'high', True),
+                       ('get_pricing', 'script', 'low', False)], str(got))
+        result('agent tools: 3 forms counted, 1 without a tool',
+               agent.get('forms_total') == 3 and agent.get('forms_without_tools') == 1,
+               f"{agent.get('forms_total')} / {agent.get('forms_without_tools')}")
+        result('agent tools: potentialAction names read from JSON-LD @graph',
+               'get_pricing' in (agent.get('schema_actions') or []), str(agent.get('schema_actions')))
+        result('agent tools: no tool was called and no form submitted',
+               not any(h.split(' ', 1)[1].startswith(('/checkout', '/search', '/contact')) for h in hits),
+               str(hits))
+
+        issues = crawler.issue_detector.get_issues()
+        home = [(i['issue'], i['type'], i['details']) for i in issues
+                if i['url'] == base + '/' and i['category'] == 'Agent Readiness']
+        names = sorted(i[0] for i in home)
+        result('agent issues: risky autosubmit form, params missing descriptions, tools found',
+               names == ['Agent tool autosubmits a risky form', 'Agent tools found',
+                         'Tool parameters missing descriptions']
+               and any(n == 'Agent tool autosubmits a risky form' and 'place_order' in d
+                       and t == 'error' for n, t, d in home)
+               and any(n == 'Tool parameters missing descriptions' and 'search_products' in d
+                       and 'category' in d for n, t, d in home), str(home))
+
+        plain = rows.get(base + '/plain', {})
+        result('agent tools: a page without tools gets the empty default and no issue',
+               plain.get('agent_tools') == empty_agent_tools()
+               and not [i for i in issues if i['url'] == base + '/plain'
+                        and i['category'] == 'Agent Readiness'], str(plain.get('agent_tools')))
+
+        export_rows = [rows[base + '/'], plain]
+        csv_with = app_module.generate_csv_export(export_rows, ['url', 'agent_tools'])
+        csv_without = app_module.generate_csv_export(export_rows, ['url', 'title'])
+        streamed = [app_module._format_csv_value(r.get('agent_tools', ''), 'agent_tools')
+                    for r in export_rows]
+        result('agent export: short string when selected, absent when not',
+               '3 tools (2 form, 1 script)' in csv_with and 'agent_tools' not in csv_without
+               and streamed == ['3 tools (2 form, 1 script)', '']
+               and 'agent_tools' not in json.loads(app_module.generate_json_export(export_rows, ['url']))['data'][0],
+               f'{streamed}')
+
+        saved_db = crawl_db.DB_FILE
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            crawl_db.DB_FILE = os.path.join(tmp.name, 'agent.db')
+            crawl_db.init_crawl_tables()
+            crawl_id = crawl_db.create_crawl(1, 'fixture', base + '/', '127.0.0.1', {})
+            crawl_db.save_url_batch(crawl_id, export_rows)
+            with crawl_db.get_db() as conn:  # a row saved before agent_tools existed
+                conn.execute('INSERT INTO crawled_urls (crawl_id, url, status_code) VALUES (?, ?, ?)',
+                             (crawl_id, base + '/old', 200))
+            loaded = {r['url']: r for r in crawl_db.load_crawled_urls(crawl_id)}
+            result('agent tools: saved rows reload intact; older rows read as the empty default',
+                   loaded[base + '/']['agent_tools'] == agent
+                   and loaded[base + '/plain']['agent_tools'] == empty_agent_tools()
+                   and loaded[base + '/old']['agent_tools'] == empty_agent_tools(),
+                   str(loaded[base + '/old'].get('agent_tools')))
+        finally:
+            crawl_db.DB_FILE = saved_db
+            tmp.cleanup()
+    finally:
+        srv.shutdown()
+
+
 TESTS = (
     test_cross_domain_redirect,
     test_external_images,
@@ -2145,6 +2245,7 @@ TESTS = (
     test_warc_download_list_and_delete_endpoints,
     test_crawls_are_private_to_their_owner_and_guest_session,
     test_redirect_responses_and_temporary_flag,
+    test_agent_readiness_detection,
 )
 
 
