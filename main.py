@@ -24,10 +24,12 @@ sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 from dotenv import load_dotenv
 load_dotenv()
 
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file, g
+from flask.sessions import SecureCookieSessionInterface
 from flask_compress import Compress
 from functools import wraps
 from src.crawler import WebCrawler
+from src import api_keys
 from src.core.ngram_analyzer import NgramAnalyzer
 from src.settings_manager import SettingsManager
 
@@ -82,6 +84,17 @@ if not os.environ.get('SECRET_KEY'):
     print('⚠️  WARNING: SECRET_KEY not set — using an ephemeral random key. '
           'Sessions will not persist across restarts. Set SECRET_KEY in production.', flush=True)
 
+# Marketwake: a request made with an API key never gets a session cookie, so
+# the identity login_required gives it lasts for that one request only.
+class _ApiKeyAwareSessionInterface(SecureCookieSessionInterface):
+    def should_set_cookie(self, app, session):
+        if g.get('api_key_name'):
+            return False
+        return super().should_set_cookie(app, session)
+
+
+app.session_interface = _ApiKeyAwareSessionInterface()
+
 # Enable compression for all responses
 Compress(app)
 
@@ -90,6 +103,7 @@ os.makedirs("data", exist_ok=True)
 
 # Initialize database on startup
 init_db()
+api_keys.init_table()  # Marketwake
 
 def generate_random_password(length=16):
     """Generate a random password with letters, digits, and symbols"""
@@ -265,6 +279,10 @@ def login_required(f):
     """Decorator to require login for routes"""
     @wraps(f)
     def decorated_function(*args, **kwargs):
+        # Marketwake: other tools sign in with 'Authorization: Bearer <key>'
+        token = api_keys.bearer_token(request.headers.get('Authorization'))
+        if token is not None:
+            return _run_with_api_key(token, f, *args, **kwargs)
         # In local mode, auto-login if not already logged in
         if LOCAL_MODE and 'user_id' not in session:
             auto_login_local_mode()
@@ -275,6 +293,25 @@ def login_required(f):
             return redirect(url_for('login_page'))
         return f(*args, **kwargs)
     return decorated_function
+
+def _run_with_api_key(token, view, *args, **kwargs):
+    """Marketwake: run a read-only route as the account that owns an API key.
+
+    The key's owner and tier are put in the session for this request only;
+    _ApiKeyAwareSessionInterface keeps the cookie from being sent.
+    """
+    identity = api_keys.identity_for_key(token)
+    if not identity:
+        return jsonify({'success': False, 'error': 'Invalid or revoked API key'}), 401
+    if request.endpoint not in api_keys.READ_ONLY_ENDPOINTS:
+        return jsonify({'success': False, 'error': 'API keys can only read crawls'}), 403
+    g.api_key_name = identity['key_name']
+    session.clear()
+    session['user_id'] = identity['user_id']
+    session['tier'] = identity['tier']
+    session['session_id'] = f"api-key-{identity['key_id']}"
+    print(f"API key '{identity['key_name']}': {request.method} {request.path}", flush=True)
+    return view(*args, **kwargs)
 
 # Multi-tenant crawler instances
 crawler_instances = {}  # session_id -> {'crawler': WebCrawler, 'settings': SettingsManager, 'last_accessed': datetime}
