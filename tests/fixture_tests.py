@@ -2202,6 +2202,102 @@ def test_agent_readiness_detection():
         srv.shutdown()
 
 
+def test_api_keys_are_read_only_and_cookie_free():
+    """Marketwake: a read-only API key for other tools (the MW AEO app).
+
+    A key reads crawls as its owner, only on the read-only routes, never gets
+    a session cookie, and stops working once revoked or if its owner loses
+    verification. Browser logins are unaffected.
+    """
+    import tempfile
+    os.environ.setdefault('LOCAL_MODE', 'true')
+    import main as app_module
+    from src import auth_db, crawl_db, api_keys
+    import manage
+
+    saved = (auth_db.DB_FILE, crawl_db.DB_FILE)
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        auth_db.DB_FILE = crawl_db.DB_FILE = os.path.join(tmp.name, 'keys.db')
+        auth_db.init_db()
+        crawl_db.init_crawl_tables()
+        api_keys.init_table()
+        with auth_db.get_db() as conn:
+            conn.execute("INSERT INTO users (id, username, email, password_hash, verified, tier) "
+                         "VALUES (1, 'owner', 'o@example.test', 'x', 1, 'user')")
+            conn.execute("INSERT INTO users (id, username, email, password_hash, verified, tier) "
+                         "VALUES (2, 'other', 'p@example.test', 'x', 1, 'user')")
+            conn.execute("INSERT INTO users (id, username, email, password_hash, verified, tier) "
+                         "VALUES (3, 'boss', 'b@example.test', 'x', 1, 'admin')")
+        mine = crawl_db.create_crawl(1, 's1', 'http://mine.example.test/', 'mine.example.test', {})
+        theirs = crawl_db.create_crawl(2, 's2', 'http://theirs.example.test/', 'theirs.example.test', {})
+
+        key = api_keys.create_key('MW AEO app', 1)
+        auth = {'Authorization': f'Bearer {key}'}
+        client = app_module.app.test_client()
+
+        resp = client.get('/api/crawls/list', headers=auth)
+        ids = [c['id'] for c in (resp.get_json() or {}).get('crawls', [])]
+        result('api key: lists only its owner\'s crawls', resp.status_code == 200 and ids == [mine],
+               f'{resp.status_code} {ids}')
+        result('api key: no session cookie is sent',
+               'Set-Cookie' not in resp.headers, str(resp.headers.get('Set-Cookie')))
+
+        detail = client.get(f'/api/crawls/{mine}', headers=auth)
+        other = client.get(f'/api/crawls/{theirs}', headers=auth)
+        stats = client.get('/api/crawls/stats', headers=auth)
+        result('api key: reads its owner\'s crawl, not another user\'s, and stats',
+               detail.status_code == 200 and other.status_code == 404 and stats.status_code == 200,
+               f'{detail.status_code} {other.status_code} {stats.status_code}')
+
+        start = client.post('/api/start_crawl', headers=auth, json={'url': 'http://mine.example.test/'})
+        delete = client.delete(f'/api/crawls/{mine}/delete', headers=auth)
+        export = client.get('/api/export_stream?type=urls', headers=auth)
+        still_there = crawl_db.get_crawl_by_id(mine) is not None
+        result('api key: write and session-bound routes are refused with 403',
+               start.status_code == 403 and delete.status_code == 403 and export.status_code == 403
+               and still_there, f'{start.status_code} {delete.status_code} {export.status_code}')
+
+        bad = client.get('/api/crawls/list', headers={'Authorization': 'Bearer lck_not-a-real-key'})
+        result('api key: an unknown key gets 401, even in local mode', bad.status_code == 401,
+               str(bad.status_code))
+
+        admin_key = api_keys.create_key('Admin reader', 3)
+        admin_ids = [c['id'] for c in (client.get('/api/crawls/list', headers={
+            'Authorization': f'Bearer {admin_key}'}).get_json() or {}).get('crawls', [])]
+        result('api key: an admin-owned key sees every crawl', sorted(admin_ids) == sorted([mine, theirs]),
+               str(admin_ids))
+
+        with auth_db.get_db() as conn:
+            conn.execute('UPDATE users SET verified = 0 WHERE id = 1')
+        unverified = client.get('/api/crawls/list', headers=auth)
+        with auth_db.get_db() as conn:
+            conn.execute('UPDATE users SET verified = 1 WHERE id = 1')
+        result('api key: stops working if its owner is unverified', unverified.status_code == 401,
+               str(unverified.status_code))
+
+        manage.main(['revoke-api-key', 'MW AEO app'])
+        revoked = client.get('/api/crawls/list', headers=auth)
+        result('api key: revoked through manage.py, then 401', revoked.status_code == 401,
+               str(revoked.status_code))
+
+        with auth_db.get_db() as conn:
+            stored = [r[0] for r in conn.execute('SELECT key_hash FROM api_keys')]
+        result('api key: only a hash is stored', key not in stored and admin_key not in stored
+               and all(len(h) == 64 for h in stored))
+
+        with client.session_transaction() as s:
+            s['user_id'] = 2
+            s['tier'] = 'user'
+        browser = client.get('/api/crawls/list')
+        browser_ids = [c['id'] for c in (browser.get_json() or {}).get('crawls', [])]
+        result('api key: a normal browser session still works', browser.status_code == 200
+               and browser_ids == [theirs], str(browser_ids))
+    finally:
+        auth_db.DB_FILE, crawl_db.DB_FILE = saved
+        tmp.cleanup()
+
+
 TESTS = (
     test_cross_domain_redirect,
     test_external_images,
@@ -2246,6 +2342,7 @@ TESTS = (
     test_crawls_are_private_to_their_owner_and_guest_session,
     test_redirect_responses_and_temporary_flag,
     test_agent_readiness_detection,
+    test_api_keys_are_read_only_and_cookie_free,
 )
 
 

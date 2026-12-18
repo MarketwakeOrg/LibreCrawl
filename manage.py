@@ -6,6 +6,9 @@ rather than through hand-written SQL against data/users.db.
     python manage.py users
     python manage.py approve <username> [--tier user]
     python manage.py set-tier <username> <guest|user|extra|admin>
+    python manage.py create-api-key "<name>" --owner <username>
+    python manage.py revoke-api-key "<name>"
+    python manage.py api-keys
 
 In Docker, run it inside the container:
 
@@ -19,6 +22,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from src import auth_db  # noqa: E402
+from src import api_keys  # noqa: E402
 
 TIERS = ('guest', 'user', 'extra', 'admin')
 
@@ -63,6 +67,40 @@ def cmd_set_tier(args):
     print(f"'{args.username}' is now tier {args.tier}{note}")
 
 
+# Marketwake: read-only API keys for other tools (see src/api_keys.py)
+def cmd_create_api_key(args):
+    with auth_db.get_db() as conn:
+        owner = _find(conn.cursor(), args.owner)
+    if not owner['verified']:
+        sys.exit(f"'{args.owner}' is not verified, so a key owned by it would not work")
+    try:
+        key = api_keys.create_key(args.name, owner['id'])
+    except ValueError as e:
+        sys.exit(str(e))
+    print(f"created key '{args.name}', acting as '{args.owner}' (tier {owner['tier'] or 'guest'})")
+    print('copy it now; it is not stored and cannot be shown again:')
+    print(key)
+
+
+def cmd_revoke_api_key(args):
+    count = api_keys.revoke_key(args.name)
+    if not count:
+        sys.exit(f"no active key named '{args.name}' (see: python manage.py api-keys)")
+    print(f"revoked key '{args.name}'")
+
+
+def cmd_api_keys(args):
+    keys = api_keys.list_keys()
+    if not keys:
+        print('no API keys')
+        return
+    print(f'{"name":<24} {"owner":<16} {"created":<19} {"last used":<19} {"status":<8}')
+    for k in keys:
+        status = 'revoked' if k['revoked_at'] else 'active'
+        print(f'{k["name"][:24]:<24} {(k["owner"] or "?")[:16]:<16} {str(k["created_at"])[:19]:<19} '
+              f'{str(k["last_used_at"] or "never")[:19]:<19} {status:<8}')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='LibreCrawl account admin')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -80,8 +118,20 @@ def main(argv=None):
     set_tier.add_argument('tier', choices=TIERS)
     set_tier.set_defaults(func=cmd_set_tier)
 
+    create_key = sub.add_parser('create-api-key', help='create a read-only API key for another tool')
+    create_key.add_argument('name', help='what the key is for, for example "MW AEO app"')
+    create_key.add_argument('--owner', required=True, help='the account the key acts as')
+    create_key.set_defaults(func=cmd_create_api_key)
+
+    revoke_key = sub.add_parser('revoke-api-key', help='revoke an API key by name')
+    revoke_key.add_argument('name')
+    revoke_key.set_defaults(func=cmd_revoke_api_key)
+
+    sub.add_parser('api-keys', help='list API keys').set_defaults(func=cmd_api_keys)
+
     args = parser.parse_args(argv)
     auth_db.init_db()
+    api_keys.init_table()
     args.func(args)
 
 
