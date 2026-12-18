@@ -35,6 +35,7 @@ Each test pins a bug that reached production once:
 | `test_canonicals_and_titles` | Repeated or conflicting canonicals (tags or `Link` headers) go unreported, conflicting ones still mark the page canonicalised, a header-only canonical is missed, or titles inside SVG/`<object>`/`<iframe>` count as page titles |
 | `test_analysis_persists_and_crawls_compare` | Analysis fields or the final `linked_from` are lost on reload, crawl comparison misreports changes or leaks another user's crawls, or a resumed crawl saves its end-of-crawl issues twice |
 | `test_api_keys_are_read_only_and_cookie_free` | (Marketwake) An API key reads another user's crawls, calls a write route, gets a session cookie, keeps working after it is revoked or its owner is unverified, or stores the key itself instead of a hash |
+| `test_check_registry_findings_and_url_keys` | (Marketwake) A check pack's findings lose their check id, version or evidence; a saved issue has no URL join key or the wrong one; a broken pack takes down a page's other issues; a disabled pack still runs; the crawl forgets which packs ran; or a database from before the registry fails to load |
 
 ## crawl_harness.py
 

@@ -5,11 +5,13 @@ Enables crash recovery and historical crawl access
 """
 import sqlite3
 import json
+import sys
 import time
 from datetime import datetime
 from contextlib import contextmanager
 
 from src.core.seo_extractor import empty_agent_tools
+from src.checks.urlkey import url_key  # Marketwake
 
 # Database file location (same as auth database) - stored in data/ for Docker volume persistence
 import os
@@ -182,6 +184,12 @@ def init_crawl_tables():
         except sqlite3.OperationalError:
             pass  # Column already exists
 
+        # Marketwake: migration: which check packs and versions a crawl ran
+        try:
+            cursor.execute('ALTER TABLE crawls ADD COLUMN checks_snapshot TEXT')
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+
         # Migration: text sources for n-gram analysis
         try:
             cursor.execute('ALTER TABLE crawled_urls ADD COLUMN body_text TEXT')
@@ -243,6 +251,17 @@ def init_crawl_tables():
                 FOREIGN KEY (crawl_id) REFERENCES crawls(id) ON DELETE CASCADE
             )
         ''')
+
+        # Marketwake: migration: check registry fields on issues (src/checks).
+        # ADD COLUMN is instant in SQLite, even on a large database; older rows
+        # read as empty (status as 'open').
+        for column in ('check_id TEXT', 'pack TEXT', 'pack_version TEXT', 'url_key TEXT',
+                       'evidence TEXT', "status TEXT DEFAULT 'open'", 'status_by TEXT',
+                       'status_reason TEXT'):
+            try:
+                cursor.execute(f'ALTER TABLE crawl_issues ADD COLUMN {column}')
+            except sqlite3.OperationalError:
+                pass  # Column already exists
 
         # Queue table for crash recovery
         cursor.execute('''
@@ -466,20 +485,29 @@ def save_issues_batch(crawl_id, issues):
 
             rows = []
             for issue in issues:
+                # Marketwake: every issue gets a URL join key; check pack
+                # findings also carry their check id, pack and evidence
+                evidence = issue.get('evidence')
                 row = (
                     crawl_id,
                     issue.get('url'),
                     issue.get('type'),
                     issue.get('category'),
                     issue.get('issue'),
-                    issue.get('details')
+                    issue.get('details'),
+                    issue.get('check_id'),
+                    issue.get('pack'),
+                    issue.get('pack_version'),
+                    url_key(issue.get('url')),
+                    json.dumps(evidence, default=str) if evidence else None,
                 )
                 rows.append(row)
 
             cursor.executemany('''
                 INSERT INTO crawl_issues (
-                    crawl_id, url, type, category, issue, details
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    crawl_id, url, type, category, issue, details,
+                    check_id, pack, pack_version, url_key, evidence
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', rows)
 
             print(f"Saved {len(issues)} issues to database for crawl {crawl_id}")
@@ -891,11 +919,48 @@ def load_crawl_issues(crawl_id, limit=None, offset=0):
 
             cursor.execute(query, params)
 
-            return [dict(row) for row in cursor.fetchall()]
+            # Marketwake: a loaded crawl holds every issue in memory, so the
+            # check registry fields cost as little as possible: empty ones
+            # are left out (when the dict is built, since popping keys later
+            # does not shrink it), url_key shares the url string when they
+            # match, and evidence (saved as JSON) comes back as a dict
+            rows = cursor.fetchall()
+            columns = [d[0] for d in cursor.description]
+            optional = [c in _OPTIONAL_ISSUE_FIELDS for c in columns]
+            issues = [{c: v for c, v, opt in zip(columns, row, optional) if not (opt and v is None)}
+                      for row in rows]
+            for issue in issues:
+                if issue.get('url_key') == issue.get('url'):
+                    issue['url_key'] = issue.get('url')
+                if isinstance(issue.get('status'), str):
+                    issue['status'] = sys.intern(issue['status'])
+                raw = issue.get('evidence')
+                if raw:
+                    try:
+                        issue['evidence'] = json.loads(raw)
+                    except (TypeError, ValueError):
+                        issue['evidence'] = {}
+            return issues
 
     except Exception as e:
         print(f"Error loading issues: {e}")
         return []
+
+
+_OPTIONAL_ISSUE_FIELDS = ('check_id', 'pack', 'pack_version', 'url_key', 'evidence',
+                          'status_by', 'status_reason')
+
+
+def set_checks_snapshot(crawl_id, snapshot):
+    """Marketwake: save which check packs and versions a crawl runs."""
+    try:
+        with get_db() as conn:
+            conn.execute('UPDATE crawls SET checks_snapshot = ? WHERE id = ?',
+                         (json.dumps(snapshot), crawl_id))
+        return True
+    except Exception as e:
+        print(f"Error saving checks snapshot: {e}")
+        return False
 
 def get_resume_data(crawl_id):
     """Get all data needed to resume a crawl"""

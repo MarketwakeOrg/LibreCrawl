@@ -472,6 +472,11 @@ class WebCrawler:
                 if self.crawl_id:
                     self.db_save_enabled = True
                     print(f"Database persistence enabled for crawl {self.crawl_id}")
+                    # Marketwake: record which check packs and versions run
+                    from src.checks import default_registry
+                    from src.crawl_db import set_checks_snapshot
+                    set_checks_snapshot(self.crawl_id, default_registry.snapshot(
+                        self.config.get('disabled_check_packs') or []))
 
             self.headless = bool(headless and session_id and self.crawl_id)
 
@@ -522,6 +527,8 @@ class WebCrawler:
                                         retain=not self.headless)
         self.sitemap_parser = SitemapParser(self.session, self.base_domain, self.config['timeout'])
         self.issue_detector = IssueDetector(self.config.get('issue_exclusion_patterns', []))
+        # Marketwake: check packs can be switched off per crawl (src/checks)
+        self.issue_detector.disabled_check_packs = set(self.config.get('disabled_check_packs') or [])
         extractor = CustomExtractor(self.config.get('custom_extractors') or [])
         for error in extractor.errors:
             print(f"Custom extraction rule skipped: {error}")
