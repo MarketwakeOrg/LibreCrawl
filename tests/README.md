@@ -20,6 +20,7 @@ Each test pins a bug that reached production once:
 | Test | What breaks if it fails |
 |---|---|
 | `test_blocked_pages_and_refused_robots_txt` | (Marketwake) A 401/403 on robots.txt blocks the whole site instead of crawling on with one warning; a 4xx, 5xx or no-response row gets page checks (false missing-meta, thin-content issues); or robots.txt is cached from an earlier crawl |
+| `test_followed_redirects_report_their_first_code` | (Marketwake) With Follow Redirects on, a 301/302/307/308 row reports the final 200, so the 3xx filter, exports and link statuses miss the redirect; or the stored status code changes, so page checks stop running on the fetched content |
 | `test_cross_domain_redirect` | A page redirecting off-site makes the crawler resolve that site's relative links against your domain, inventing internal 404s |
 | `test_external_images` | Off-domain images get requested and listed even with external crawling off |
 | `test_sitemap_discovery_is_async` | Sitemap probing blocks the start-crawl request, or the crawl finishes before discovery delivers its URLs |

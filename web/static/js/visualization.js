@@ -438,7 +438,10 @@ function updateVisualizationFromLoadedData(urls, links) {
     for (let idx = 0; idx < pages_to_visualize.length; idx++) {
         const page = pages_to_visualize[idx];
         const url = page.url || '';
-        const status_code = page.status_code || 0;
+        // Marketwake: a followed redirect is coloured by its own (first) code
+        const hops = page.redirects;
+        const status_code = (Array.isArray(hops) && hops.length && hops[0] && hops[0].status_code)
+            || page.status_code || 0;
 
         // Assign color based on status code
         let color = '#6b7280';

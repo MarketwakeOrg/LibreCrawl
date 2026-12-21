@@ -31,6 +31,7 @@ from functools import wraps
 from src.crawler import WebCrawler
 from src import api_keys
 from src.core.ngram_analyzer import NgramAnalyzer
+from src.core.crawl_analysis import reported_status, with_reported_status
 from src.settings_manager import SettingsManager
 
 NGRAM_EXPORT_FIELDS = [
@@ -1138,7 +1139,7 @@ def visualization_data():
 
         for idx, page in enumerate(pages_to_visualize):
             url = page.get('url', '')
-            status_code = page.get('status_code', 0)
+            status_code = reported_status(page) or 0
 
             # Assign color based on status code
             if 200 <= status_code < 300:
@@ -1218,7 +1219,7 @@ def filter_crawl_urls(urls, filter_type):
         return urls
     result = []
     for u in urls:
-        status = u.get('status_code')
+        status = reported_status(u)
         content_type = (u.get('content_type') or '').lower()
         if filter_type == 'internal':
             keep = u.get('is_internal')
@@ -1799,7 +1800,7 @@ def export_stream():
             links = crawler.link_manager.all_links if crawler.link_manager else []
             # Update link statuses from crawled URLs
             if links and crawler.crawl_results:
-                status_lookup = {u['url']: u.get('status_code') for u in crawler.crawl_results}
+                status_lookup = {u['url']: reported_status(u) for u in crawler.crawl_results}
                 for link in links:
                     target = link.get('target_url')
                     if target in status_lookup:
@@ -1926,6 +1927,7 @@ def export_stream():
             if not regular_fields:
                 return jsonify({'success': False, 'error': 'No fields selected'}), 400
 
+            urls, regular_fields = with_reported_status(urls, regular_fields)
             urls, regular_fields = flatten_custom_extraction(
                 urls, regular_fields, join=export_format != 'json')
 
@@ -2233,7 +2235,7 @@ def export_data():
 
         # Update link statuses from crawled URLs (fixes missing status codes in exports)
         if links and urls:
-            status_lookup = {url_data['url']: url_data.get('status_code') for url_data in urls}
+            status_lookup = {url_data['url']: reported_status(url_data) for url_data in urls}
             for link in links:
                 target_url = link.get('target_url')
                 if target_url in status_lookup:
@@ -2329,6 +2331,7 @@ def export_data():
 
         # Generate regular export if there are regular fields
         if regular_fields:
+            urls, regular_fields = with_reported_status(urls, regular_fields)
             urls, regular_fields = flatten_custom_extraction(
                 urls, regular_fields, join=export_format != 'json')
             if export_format == 'csv':
