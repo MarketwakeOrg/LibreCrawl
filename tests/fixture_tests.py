@@ -2298,6 +2298,147 @@ def test_api_keys_are_read_only_and_cookie_free():
         tmp.cleanup()
 
 
+def test_check_registry_findings_and_url_keys():
+    """Marketwake: check packs run through one registry and save as keyed findings.
+
+    Agent readiness is the first pack. Its findings keep the same names and
+    text as before and gain a check id, pack version and evidence; every saved
+    issue gets a URL join key; each crawl records which packs it ran; a pack
+    can be switched off; and a database from before the registry still opens.
+    """
+    import json
+    import sqlite3
+    import tempfile
+    os.environ.setdefault('LOCAL_MODE', 'true')
+    from src import auth_db, crawl_db
+    from src.checks import Pack, CheckSpec, Registry, default_registry, url_key
+
+    keys = {
+        'HTTPS://Example.COM': 'https://example.com/',
+        'https://example.com:443/a/?b=1#top': 'https://example.com/a/?b=1',
+        'http://example.com:8080/A': 'http://example.com:8080/A',
+        'https://example.com/a': 'https://example.com/a',
+        '': '',
+        'not a url': 'not a url',
+    }
+    got = {u: url_key(u) for u in keys}
+    result('url key: host and scheme lowercased, default port and fragment dropped, path kept',
+           got == keys, str({u: v for u, v in got.items() if v != keys[u]}))
+
+    class Broken(Pack):
+        id, version = 'broken', '0.1'
+        checks = (CheckSpec('BR-001', 'Never', 'Test', 'info'),)
+
+        def run(self, context):
+            raise RuntimeError('boom')
+
+    class Echo(Pack):
+        id, version = 'echo', '0.1'
+        checks = (CheckSpec('EC-001', 'Echo', 'Test', 'warning'),)
+
+        def run(self, context):
+            return [self.finding('EC-001', context.url, 'hello', {'n': 1})]
+
+    registry = Registry()
+    registry.register(Broken())
+    registry.register(Echo())
+    findings = registry.run_page_packs({'url': 'https://example.com/x'})
+    try:
+        registry.register(Echo())
+        duplicate_refused = False
+    except ValueError:
+        duplicate_refused = True
+    result('registry: a failing pack is skipped, the others still run, duplicates are refused',
+           [f['check_id'] for f in findings] == ['EC-001'] and findings[0]['type'] == 'warning'
+           and findings[0]['issue'] == 'Echo' and duplicate_refused, str(findings))
+    result('registry: a disabled pack does not run and is left out of the snapshot',
+           not registry.run_page_packs({'url': 'u'}, disabled=['echo', 'broken'])
+           and [p['pack'] for p in registry.snapshot(disabled=['broken'])] == ['echo'])
+
+    site = BASE_PORT + 52
+    page = html('<form toolname="place_order" tooldescription="Places an order" toolautosubmit '
+                'action="/checkout"><input name="sku"></form><a href="/plain">plain</a>')
+    srv = serve(make_handler({'/': page, '/plain': html('<p>No tools.</p>')}), site)
+    base = f'http://127.0.0.1:{site}'
+    saved = (auth_db.DB_FILE, crawl_db.DB_FILE)
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        auth_db.DB_FILE = crawl_db.DB_FILE = os.path.join(tmp.name, 'registry.db')
+        auth_db.init_db()
+        crawl_db.init_crawl_tables()
+
+        def saved_crawl(**extra):
+            crawler = WebCrawler()
+            crawler.config.update({
+                'delay': 0.02, 'concurrency': 5, 'max_urls': 50, 'max_depth': 2,
+                'crawl_external': False, 'crawl_images': False,
+                'discover_sitemaps': False, 'respect_robots': False, **extra})
+            crawler.batch_save_size = 1
+            ok, message = crawler.start_crawl(base + '/', user_id=1, session_id='registry-session')
+            assert ok, message
+            deadline = time.time() + 120
+            while crawler.is_running and time.time() < deadline:
+                time.sleep(0.1)
+            return crawler
+
+        first = saved_crawl()
+        issues = crawl_db.load_crawl_issues(first.crawl_id)
+        agent = [i for i in issues if i['category'] == 'Agent Readiness']
+        risky = [i for i in agent if i['check_id'] == 'AR-001']
+        result('registry: agent readiness findings save with check id, pack version and evidence',
+               len(risky) == 1 and risky[0]['pack'] == 'agent-readiness'
+               and risky[0]['pack_version'] == default_registry.packs()[0].version
+               and risky[0]['issue'] == 'Agent tool autosubmits a risky form'
+               and risky[0]['evidence'].get('tool') == 'place_order'
+               and risky[0]['status'] == 'open', str(risky))
+        others = [i for i in issues if i['category'] != 'Agent Readiness']
+        result('registry: every saved issue has a URL key (sharing the url string when equal); '
+               'older-style issues have no check id',
+               issues and all(i['url_key'] == url_key(i['url']) for i in issues)
+               and others and all(i.get('check_id') is None for i in others)
+               and all(i['url_key'] is i['url'] for i in others),
+               str([(i['issue'], i.get('url_key'), i.get('check_id')) for i in issues][:4]))
+        crawl_row = crawl_db.get_crawl_by_id(first.crawl_id) or {}
+        snapshot = json.loads(crawl_row.get('checks_snapshot') or '[]')
+        result('registry: the crawl records which packs and versions ran',
+               [(p['pack'], p['version']) for p in snapshot]
+               == [(p.id, p.version) for p in default_registry.packs()], str(snapshot))
+
+        second = saved_crawl(disabled_check_packs=['agent-readiness'])
+        later = crawl_db.load_crawl_issues(second.crawl_id)
+        snapshot = json.loads((crawl_db.get_crawl_by_id(second.crawl_id) or {}).get('checks_snapshot') or '[]')
+        result('registry: a crawl can switch a pack off',
+               not [i for i in later if i['category'] == 'Agent Readiness'] and snapshot == [],
+               str(snapshot))
+    finally:
+        auth_db.DB_FILE, crawl_db.DB_FILE = saved
+        srv.shutdown()
+
+    old_db = os.path.join(tmp.name, 'old.db')
+    conn = sqlite3.connect(old_db)
+    conn.execute('CREATE TABLE crawls (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, '
+                 "session_id TEXT NOT NULL, base_url TEXT NOT NULL, base_domain TEXT, status TEXT DEFAULT 'running')")
+    conn.execute('CREATE TABLE crawl_issues (id INTEGER PRIMARY KEY AUTOINCREMENT, crawl_id INTEGER NOT NULL, '
+                 'url TEXT NOT NULL, type TEXT, category TEXT, issue TEXT, details TEXT, '
+                 'detected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)')
+    conn.execute("INSERT INTO crawls (session_id, base_url) VALUES ('s', 'https://old.example')")
+    conn.execute("INSERT INTO crawl_issues (crawl_id, url, type, category, issue, details) "
+                 "VALUES (1, 'https://old.example/', 'warning', 'SEO', 'Missing Title', '')")
+    conn.commit()
+    conn.close()
+    saved = (auth_db.DB_FILE, crawl_db.DB_FILE)
+    try:
+        auth_db.DB_FILE = crawl_db.DB_FILE = old_db
+        crawl_db.init_crawl_tables()
+        old = crawl_db.load_crawl_issues(1)
+        result('registry: issues saved before the registry load with empty new fields',
+               len(old) == 1 and old[0]['issue'] == 'Missing Title' and 'check_id' not in old[0]
+               and 'evidence' not in old[0] and old[0]['status'] == 'open', str(old))
+    finally:
+        auth_db.DB_FILE, crawl_db.DB_FILE = saved
+        tmp.cleanup()
+
+
 TESTS = (
     test_cross_domain_redirect,
     test_external_images,
@@ -2343,6 +2484,7 @@ TESTS = (
     test_redirect_responses_and_temporary_flag,
     test_agent_readiness_detection,
     test_api_keys_are_read_only_and_cookie_free,
+    test_check_registry_findings_and_url_keys,
 )
 
 
