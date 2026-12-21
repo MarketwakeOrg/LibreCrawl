@@ -1420,6 +1420,10 @@ class WebCrawler:
                 # Marketwake: WebMCP agent readiness (detect and report only)
                 self.seo_extractor.extract_agent_tools(soup, response.text, result, final_url)
                 self._apply_custom_extraction(soup, response.content, result)
+                if 200 <= response.status_code < 300:
+                    self._run_page_checks(response.text, final_url, result,
+                                          headers=dict(response.headers),
+                                          html_bytes=len(response.content))
 
                 # Collect all links (returns only the ones new to this crawl)
                 new_links = self.link_manager.collect_all_links(soup, url, self.crawl_results,
@@ -1558,6 +1562,8 @@ class WebCrawler:
             self.seo_extractor.extract_agent_tools(soup, html_content, result, final_url)
             self._apply_custom_extraction(soup, html_content, result)
             _apply_header_canonicals(result, timing.get('link_header', ''))
+            if 200 <= (status_code or 0) < 300:
+                self._run_page_checks(html_content, final_url, result)
 
             # Collect all links (returns only the ones new to this crawl)
             new_links = self.link_manager.collect_all_links(soup, url, self.crawl_results,
@@ -1688,8 +1694,27 @@ class WebCrawler:
             return result
         return {key: result[key] for key in self.SLIM_RESULT_FIELDS if key in result}
 
+    def _run_page_checks(self, html, url, result, headers=None, html_bytes=None):
+        """Marketwake: claude-seo's page checks on the HTML already fetched.
+
+        Only the approved findings are kept, on the row as _page_checks, for
+        the page-checks pack to report; _accept_result removes the key once
+        issues are detected, so it is never saved or sent to the browser.
+        """
+        from src.checks.packs.page_checks import PACK_ID, compact_findings
+        if PACK_ID in (self.config.get('disabled_check_packs') or []):
+            return
+        try:
+            from src.vendor.claude_seo import load_page_checks
+            report = load_page_checks().run_checks(html or '', url, headers=headers,
+                                                   html_bytes=html_bytes)
+            result['_page_checks'] = compact_findings(report)
+        except Exception as e:
+            print(f"Page checks failed on {url}: {e}")
+
     def _accept_result(self, result, label=''):
         """Count a fetched row, detect its issues and batch both for saving"""
+        page_checks = result.pop('_page_checks', None)
         self._finalize_result(result)
         with self.results_lock:
             self.crawl_results.append(self._kept_result(result))
@@ -1705,7 +1730,12 @@ class WebCrawler:
         # Track per-user memory
         self.user_memory.track_url(result)
 
-        self.issue_detector.detect_issues(result)
+        if page_checks is not None:
+            result['_page_checks'] = page_checks
+        try:
+            self.issue_detector.detect_issues(result)
+        finally:
+            result.pop('_page_checks', None)
         self._take_new_issues()
 
         if self.db_save_enabled and len(self.unsaved_urls) >= self.batch_save_size:

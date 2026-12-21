@@ -41,6 +41,7 @@ claude-seo and Scrawly are MIT licensed. When a check is ported from either, say
 | Pack | Scope | Checks | Source |
 | :-- | :-- | :-- | :-- |
 | `agent-readiness` | page | AR-001 to AR-005: WebMCP tools a page offers to agents | Marketwake |
+| `page-checks` | page | PG-001 to PG-015: the 15 claude-seo page checks approved on 21 Dec (mixed content, placeholder text, invalid JSON-LD, HTML over 2 MB, hidden AI instructions, meta refresh, hreflang self-link, alt text by image type, lazy first image, empty links, og:image, generic link text, URL case and double slashes). Replaces our Images Without Alt Text and Large Page Size while on | claude-seo `page_checks.py`, run by `WebCrawler._run_page_checks` on the fetched HTML |
 | `site-agent-access` | site | SAA-001 to SAA-013: robots.txt for 13 AI crawlers and agents (summary plus blocked AI search crawlers), Content-Signal, llms.txt, Markdown delivery, agent discovery documents, JavaScript-only content, soft 404s | claude-seo `agentic_check.py` |
 | `site-security` | site | SEC-001 to SEC-029: TLS certificate, HTTPS and www redirects, security headers, cookie flags | claude-seo `transport_check.py` |
 

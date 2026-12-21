@@ -149,10 +149,12 @@ class Registry:
 
 def _build_default_registry():
     from .packs.agent_readiness import AgentReadinessPack
+    from .packs.page_checks import PageChecksPack
     from .packs.site_agent_access import SiteAgentAccessPack
     from .packs.site_security import SiteSecurityPack
     registry = Registry()
     registry.register(AgentReadinessPack())
+    registry.register(PageChecksPack())
     registry.register(SiteAgentAccessPack())
     registry.register(SiteSecurityPack())
     return registry
