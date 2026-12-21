@@ -8,7 +8,7 @@ A pack is a Python class with:
 
 - `id`: a short name, for example `agent-readiness`
 - `version`: bump it whenever a check's logic or wording changes, so trends compare like with like
-- `scope`: `page` (runs on every HTML page). `site`, `post_crawl` and `rendered` are reserved for later packs.
+- `scope`: `page` (runs on every HTML page) or `site` (runs once per site at the end of a crawl, from `WebCrawler._run_site_checks`, time-boxed to 2 minutes; list mode checks up to 3 sites). `post_crawl` and `rendered` are reserved for later packs.
 - `checks`: one `CheckSpec` per check, each with an id (`AR-001`), the issue name shown in the UI, an existing category, a severity (`error`, `warning` or `info`), and why it matters and how to fix it
 - `run(context)`: returns a list of findings, each built with `self.finding(check_id, url, details, evidence)`
 
@@ -35,3 +35,13 @@ Each crawl also saves `checks_snapshot`: the packs and versions it ran. A crawl 
 ## Borrowing checks from other projects
 
 claude-seo and Scrawly are MIT licensed. When a check is ported from either, say so in the pack's docstring, with the repository link. Never copy code from AGPL projects (for example ShoutingToad): their licence would apply to our code too.
+
+## The packs so far
+
+| Pack | Scope | Checks | Source |
+| :-- | :-- | :-- | :-- |
+| `agent-readiness` | page | AR-001 to AR-005: WebMCP tools a page offers to agents | Marketwake |
+| `site-agent-access` | site | SAA-001 to SAA-013: robots.txt for 13 AI crawlers and agents (summary plus blocked AI search crawlers), Content-Signal, llms.txt, Markdown delivery, agent discovery documents, JavaScript-only content, soft 404s | claude-seo `agentic_check.py` |
+| `site-security` | site | SEC-001 to SEC-029: TLS certificate, HTTPS and www redirects, security headers, cookie flags | claude-seo `transport_check.py` |
+
+Site packs make their own requests with the crawl's user agent, through claude-seo's `url_safety.py`, which refuses private and internal addresses. The claude-seo files are copied unchanged into `src/vendor/claude_seo/` (see its README for the pinned commit and how to update). Proposal-based checks (llms.txt, Markdown, ARD, Content-Signal) are reported as info at most, and low-severity header gaps (no CSP, no nosniff) as info, so they never crowd out real problems.

@@ -3,7 +3,7 @@
 A pack is a named, versioned set of checks with one scope:
 
     page        runs on every crawled HTML page, from IssueDetector.detect_issues
-    site        runs once per crawl (later PRs)
+    site        runs once per site at the end of a crawl, from WebCrawler
     post_crawl  runs after the crawl over all pages (later PRs)
     rendered    runs on a sample of JavaScript-rendered pages (later PRs)
 
@@ -44,6 +44,14 @@ class PageContext:
     @property
     def url(self):
         return self.result.get('url', '')
+
+
+@dataclass
+class SiteContext:
+    """What a site pack can read: the site's root URL and the crawl's user agent."""
+    root_url: str
+    user_agent: str = ''
+    timeout: float = 10.0
 
 
 class Pack:
@@ -114,6 +122,26 @@ class Registry:
                 print(f'Check pack {pack.id} failed on {context.url}: {e}')
         return findings
 
+    def run_site_packs(self, roots, disabled=(), user_agent='', timeout=10.0):
+        """Findings from every enabled site pack, for each site root URL.
+
+        Site packs make their own requests, so a pack that raises (or a site
+        that cannot be reached) is reported and skipped, never fatal.
+        """
+        findings = []
+        for root in roots:
+            context = SiteContext(root, user_agent, timeout)
+            for pack in self.packs('site', disabled):
+                try:
+                    findings.extend(pack.run(context) or [])
+                except Exception as e:
+                    print(f'Check pack {pack.id} failed on {root}: {e}')
+        return findings
+
+    def site_issue_names(self):
+        """Issue names site packs can produce (a resumed crawl recomputes them)."""
+        return {spec.title for p in self.packs('site') for spec in p.checks}
+
     def snapshot(self, disabled=()):
         """Which packs and versions a crawl runs, saved with the crawl."""
         return [p.describe() for p in self.packs(disabled=disabled)]
@@ -121,8 +149,12 @@ class Registry:
 
 def _build_default_registry():
     from .packs.agent_readiness import AgentReadinessPack
+    from .packs.site_agent_access import SiteAgentAccessPack
+    from .packs.site_security import SiteSecurityPack
     registry = Registry()
     registry.register(AgentReadinessPack())
+    registry.register(SiteAgentAccessPack())
+    registry.register(SiteSecurityPack())
     return registry
 
 
