@@ -2204,6 +2204,66 @@ def test_blocked_pages_and_refused_robots_txt():
            str(dead_issues))
 
 
+def test_followed_redirects_report_their_first_code():
+    """Marketwake: with Follow Redirects on, a redirecting URL's row keeps
+    the final 200 (page checks run on that content), but reports show the
+    URL's own code: the 3xx filter, exports (with final_status_code beside
+    status_code) and the status of links that point at it."""
+    import csv
+    import io
+    import types
+
+    os.environ.setdefault('LOCAL_MODE', 'true')
+    import main as app_module
+    from src.core.crawl_analysis import reported_status, with_reported_status
+    from src.core.issue_detector import IssueDetector
+
+    hop = lambda code: [{'url': f'https://e.au/r{code}', 'status_code': code}]
+    urls = [{'url': f'https://e.au/r{c}', 'status_code': 200, 'title': 'Get',
+             'redirects': hop(c), 'redirected_to': 'https://e.au/get'} for c in (301, 302, 307, 308)]
+    urls += [{'url': 'https://e.au/', 'status_code': 200, 'title': 'Home', 'redirects': []},
+             {'url': 'https://e.au/old', 'status_code': 301, 'title': '',
+              'redirect_target': 'https://e.au/'}]
+
+    result('reported status is the first hop code',
+           [reported_status(u) for u in urls] == [301, 302, 307, 308, 200, 301])
+    rows, fields = with_reported_status(urls, ['url', 'status_code', 'title'])
+    result('export rows keep the final code beside it',
+           fields == ['url', 'status_code', 'final_status_code', 'title']
+           and rows[0]['status_code'] == 301 and rows[0]['final_status_code'] == 200
+           and rows[4] is urls[4] and urls[0]['status_code'] == 200,
+           f'{fields} {rows[0]}')
+    result('3xx filter lists followed and unfollowed redirects',
+           len(app_module.filter_crawl_urls(urls, '3xx')) == 5
+           and len(app_module.filter_crawl_urls(urls, '2xx')) == 1)
+
+    client = app_module.app.test_client()
+    with client.session_transaction() as s:
+        s['user_id'] = 1
+        s['username'] = 'fixture'
+        s['tier'] = 'admin'
+    client.get('/api/crawl_status?stats_only=1')
+    with client.session_transaction() as s:
+        crawler = app_module.crawler_instances[s['session_id']]['crawler']
+    crawler.crawl_results = urls
+    crawler.issue_detector = IssueDetector()
+    crawler.link_manager = types.SimpleNamespace(all_links=[
+        {'source_url': 'https://e.au/', 'target_url': 'https://e.au/r302', 'anchor_text': 'r',
+         'is_internal': True, 'target_domain': 'e.au', 'placement': 'body'}])
+
+    resp = client.get('/api/export_stream?format=csv&type=urls&fields=url,status_code,title')
+    table = list(csv.DictReader(io.StringIO(resp.data.decode())))
+    result('streamed export shows 302 and the final 200',
+           resp.status_code == 200 and table and 'final_status_code' in table[0]
+           and table[1]['status_code'] == '302' and table[1]['final_status_code'] == '200'
+           and table[4]['status_code'] == '200' and table[4]['final_status_code'] == '',
+           resp.data.decode()[:200])
+    resp = client.get('/api/export_stream?format=csv&type=links')
+    result('a link to a redirecting URL shows its 302',
+           resp.status_code == 200 and ',302' in resp.data.decode(), resp.data.decode()[:200])
+    result('stored rows are unchanged', all(u['status_code'] == 200 for u in urls[:4]))
+
+
 def test_agent_readiness_detection():
     """Marketwake: WebMCP tools are detected and reported, never called."""
     import json
@@ -2540,6 +2600,7 @@ def test_check_registry_findings_and_url_keys():
 TESTS = (
     test_cross_domain_redirect,
     test_blocked_pages_and_refused_robots_txt,
+    test_followed_redirects_report_their_first_code,
     test_external_images,
     test_sitemap_discovery_is_async,
     test_max_urls_counts_pages_not_images,

@@ -32,6 +32,44 @@ MAX_REDIRECT_HOPS = 10
 TEMPORARY_REDIRECT_CODES = (302, 307)
 
 
+def reported_status(row):
+    """The status code a report shows for a crawled URL (Marketwake).
+
+    With Follow Redirects on, a redirecting URL's row holds the final
+    page's code (usually 200) and its hops in ``redirects``. Audits need
+    the URL's own response, so reports use the first hop's code. The
+    stored ``status_code`` is unchanged, so page checks still run on the
+    content that was fetched.
+    """
+    hops = row.get('redirects') or []
+    first = hops[0] if hops and isinstance(hops[0], dict) else None
+    if first and first.get('status_code'):
+        return first['status_code']
+    return row.get('status_code')
+
+
+def with_reported_status(rows, fields=None):
+    """Rows for an export, with status_code set to reported_status().
+
+    Only redirected rows are copied (shallow), so a large crawl is not
+    duplicated in memory. A copied row keeps the final page's code in
+    final_status_code; when ``fields`` holds status_code, that column is
+    added right after it. Returns (rows, fields).
+    """
+    out = []
+    for row in rows:
+        code = reported_status(row)
+        if code != row.get('status_code'):
+            row = dict(row)
+            row['final_status_code'] = row.get('status_code')
+            row['status_code'] = code
+        out.append(row)
+    if fields is not None and 'status_code' in fields and 'final_status_code' not in fields:
+        at = fields.index('status_code') + 1
+        fields = fields[:at] + ['final_status_code'] + fields[at:]
+    return out, fields
+
+
 def temporary_redirect_issue(url, status_code, target=''):
     where = f' to {target}' if target else ''
     return {

@@ -978,10 +978,23 @@ async function saveTablePreferences() {
     }
 }
 
+// Marketwake: with Follow Redirects on, a redirecting URL's row holds the
+// final page's code (usually 200) and its hops in `redirects`. Reports show
+// the URL's own response, the first hop's code, so 301/302/307/308 rows land
+// under 3xx Redirect. Matches reported_status() in src/core/crawl_analysis.py.
+function reportedStatus(urlData) {
+    if (!urlData) return undefined;
+    const hops = urlData.redirects;
+    if (Array.isArray(hops) && hops.length && hops[0] && hops[0].status_code) {
+        return hops[0].status_code;
+    }
+    return urlData.status_code;
+}
+
 function rawOverviewValue(urlData, key) {
     switch (key) {
         case 'url': return urlData.url || '';
-        case 'status_code': return urlData.status_code;
+        case 'status_code': return reportedStatus(urlData);
         case 'title': return urlData.title || '';
         case 'meta_description': return urlData.meta_description || '';
         case 'h1': return urlData.h1 || '';
@@ -1026,7 +1039,7 @@ function rawAnalysisValue(urlData, key) {
 function rawUrlValue(urlData, key) {
     switch (key) {
         case 'url': return urlData.url || '';
-        case 'status_code': return urlData.status_code;
+        case 'status_code': return reportedStatus(urlData);
         case 'content_type': return urlData.content_type || '';
         case 'size': return Number(urlData.size || 0);
         case 'title': return urlData.title || '';
@@ -1071,6 +1084,11 @@ function agentToolFlags(tool) {
 
 function displayColumnValue(tableName, urlData, key) {
     const raw = rawColumnValue(tableName, urlData, key);
+
+    // A followed redirect shows its own code and where it ended: "301 → 200"
+    if (key === 'status_code' && raw !== urlData.status_code && urlData.status_code) {
+        return `${raw} → ${urlData.status_code}`;
+    }
 
     if (tableName === 'overview') {
         if (key === 'meta_description') {
@@ -1515,7 +1533,7 @@ function rebuildExtractionHeader() {
 }
 
 function renderExtractionRow(row, urlData) {
-    const status = urlData.status_code ||
+    const status = reportedStatus(urlData) ||
         getStatusCodeText(0, urlData.error_type);
     row.appendChild(makeTextCell(urlData.url, 'break-all'));
     row.appendChild(makeTextCell(status));
@@ -1863,7 +1881,7 @@ function updateLinksTable(links) {
     const urlStatusMap = new Map();
     if (crawlState.urls && crawlState.urls.length > 0) {
         crawlState.urls.forEach(url => {
-            urlStatusMap.set(url.url, url.status_code);
+            urlStatusMap.set(url.url, reportedStatus(url));
         });
     }
 
@@ -2359,13 +2377,13 @@ function filterVirtualScrollerData(scrollerName, filterType) {
                 case 'external':
                     return !isInternalURL(url.url);
                 case '2xx':
-                    return url.status_code >= 200 && url.status_code < 300;
+                    return reportedStatus(url) >= 200 && reportedStatus(url) < 300;
                 case '3xx':
-                    return url.status_code >= 300 && url.status_code < 400;
+                    return reportedStatus(url) >= 300 && reportedStatus(url) < 400;
                 case '4xx':
-                    return url.status_code >= 400 && url.status_code < 500;
+                    return reportedStatus(url) >= 400 && reportedStatus(url) < 500;
                 case '5xx':
-                    return url.status_code >= 500;
+                    return reportedStatus(url) >= 500;
                 case 'no_response':
                     return (url.status_code === 0 || url.status_code === null || url.status_code === undefined)
                         && url.error_type !== 'file_too_large';
@@ -2449,7 +2467,7 @@ function updateFilterCounts() {
         if (url.link_check_only) return;
 
         // Count by status code
-        const statusCode = parseInt(url.status_code);
+        const statusCode = parseInt(reportedStatus(url));
         if (statusCode >= 200 && statusCode < 300) counts['2xx']++;
         else if (statusCode >= 300 && statusCode < 400) counts['3xx']++;
         else if (statusCode >= 400 && statusCode < 500) counts['4xx']++;
@@ -2491,22 +2509,22 @@ function updateStatusCodesTable(filterType = null) {
         filteredUrls = filteredUrls.filter(url => !isInternalURL(url.url));
     } else if (filterType === '2xx') {
         filteredUrls = filteredUrls.filter(url => {
-            const status = parseInt(url.status_code);
+            const status = parseInt(reportedStatus(url));
             return status >= 200 && status < 300;
         });
     } else if (filterType === '3xx') {
         filteredUrls = filteredUrls.filter(url => {
-            const status = parseInt(url.status_code);
+            const status = parseInt(reportedStatus(url));
             return status >= 300 && status < 400;
         });
     } else if (filterType === '4xx') {
         filteredUrls = filteredUrls.filter(url => {
-            const status = parseInt(url.status_code);
+            const status = parseInt(reportedStatus(url));
             return status >= 400 && status < 500;
         });
     } else if (filterType === '5xx') {
         filteredUrls = filteredUrls.filter(url => {
-            const status = parseInt(url.status_code);
+            const status = parseInt(reportedStatus(url));
             return status >= 500;
         });
     } else if (filterType === 'no_response') {
@@ -2534,7 +2552,7 @@ function updateStatusCodesTable(filterType = null) {
         // Group status_code=0 rows by error_type so DNS / timeout / refused
         // show as distinct rows instead of collapsing into a single "0".
         const isZero = url.status_code === 0 || url.status_code === null || url.status_code === undefined;
-        const key = isZero ? `0|${url.error_type || 'unknown'}` : String(url.status_code);
+        const key = isZero ? `0|${url.error_type || 'unknown'}` : String(reportedStatus(url));
         statusCounts[key] = (statusCounts[key] || 0) + 1;
     });
 
@@ -3035,7 +3053,7 @@ function showUrlDetails(url) {
                         <div class="details-section">
                             <h4>⚡ Performance</h4>
                             <div class="details-grid">
-                                <div><strong>Status Code:</strong> ${urlData.status_code}${urlData.error_type ? ' (' + escapeHtml(getStatusCodeText(parseInt(urlData.status_code) || 0, urlData.error_type)) + ')' : ''}</div>
+                                <div><strong>Status Code:</strong> ${reportedStatus(urlData) !== urlData.status_code ? escapeHtml(String(reportedStatus(urlData))) + ' (final page ' + escapeHtml(String(urlData.status_code)) + ')' : urlData.status_code}${urlData.error_type ? ' (' + escapeHtml(getStatusCodeText(parseInt(urlData.status_code) || 0, urlData.error_type)) + ')' : ''}</div>
                                 <div><strong>Response Time:</strong> ${urlData.response_time || 0}ms</div>
                                 ${urlData.render_time ? `<div><strong>Render Time:</strong> ${urlData.render_time}ms <span style="color:#9ca3af">(includes the JS render wait)</span></div>` : ''}
                                 <div><strong>Content Type:</strong> ${safeContentType}</div>
