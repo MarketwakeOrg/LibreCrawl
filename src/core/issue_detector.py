@@ -103,6 +103,15 @@ class IssueDetector:
                 self.detected_issues.extend(issues)
             return
 
+        # Marketwake: the same for an error response (4xx, 5xx) or no response
+        # at all. A 403 "Access Denied" page is not the real page, so checking
+        # its title, meta tags or word count only reports false issues.
+        if status_code >= 400 or (status_code == 0 and (result.get('error') or result.get('error_type'))):
+            self._check_response_status_issues(result, issues)
+            with self.issues_lock:
+                self.detected_issues.extend(issues)
+            return
+
         # Critical SEO Issues
         self._check_title_issues(result, issues)
         self._check_meta_description_issues(result, issues)
@@ -255,6 +264,14 @@ class IssueDetector:
     def _check_technical_issues(self, result, issues):
         """Check for technical SEO issues"""
         url = result.get('url', '')
+        self._check_response_status_issues(result, issues)
+
+        # Canonical URL checks
+        self._check_canonical_issues(result, issues)
+
+    def _check_response_status_issues(self, result, issues):
+        """Issues for the response itself: no response, 4xx, 5xx or 3xx"""
+        url = result.get('url', '')
         status_code = result.get('status_code') or 0
 
         # No HTTP response at all (DNS failure, connection refused, timeout, etc.)
@@ -271,6 +288,9 @@ class IssueDetector:
                               'Could not establish a secure connection (certificate or TLS issue).'),
                 'connection_error': ('Connection Error',
                                      'Could not connect to the server.'),
+                # Marketwake: a listed URL robots.txt disallows (list mode)
+                'blocked_by_robots': ('Blocked by robots.txt',
+                                      'robots.txt disallows this URL, so it was not fetched.'),
             }
             if error_type and error_type != 'file_too_large':
                 title, default_details = error_label_map.get(
@@ -309,7 +329,9 @@ class IssueDetector:
                 'details': 'URL redirects to another location'
             })
 
-        # Canonical URL checks
+    def _check_canonical_issues(self, result, issues):
+        """Canonical URL checks (split out of _check_technical_issues)"""
+        url = result.get('url', '')
         canonical_url = result.get('canonical_url', '')
         if not canonical_url:
             issues.append({

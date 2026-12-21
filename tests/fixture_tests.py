@@ -2106,6 +2106,104 @@ def test_redirect_responses_and_temporary_flag():
     result('redirect followed: a 301 hop is not flagged as temporary', not temp_issues([301]))
 
 
+def _status_handler(routes):
+    """Marketwake test helper: path -> (status code, html body); routes may change mid-test."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            code, body = routes.get(self.path, (404, '<html><body>not found</body></html>'))
+            data = body.encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'text/plain' if self.path == '/robots.txt' else 'text/html')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_HEAD(self):
+            code, _ = routes.get(self.path, (404, ''))
+            self.send_response(code)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+    return Handler
+
+
+def test_blocked_pages_and_refused_robots_txt():
+    """Marketwake: a site that blocks LibreCrawl is reported, not misreported.
+
+    A 401 or 403 on robots.txt used to mark the whole site disallowed, so
+    nothing was fetched (crawl 78: all 500 Home Depot job URLs skipped). Now
+    the crawl goes on, as Google does with a 4xx robots.txt, and one warning
+    says robots.txt was refused. And an error or no-response row used to get
+    every page check, so a 403 "Access Denied" page carried 8 false issues
+    (crawl 76); now it reports only its status.
+    """
+    site = BASE_PORT + 53
+    denied = '<html><head><title>Access Denied</title></head><body>Access Denied</body></html>'
+    routes = {
+        '/robots.txt': (403, 'Forbidden'),
+        '/': (200, html('<a href="/a">a</a> <a href="/blocked">b</a> <a href="/broken">c</a>')),
+        '/a': (200, html('<p>page a</p>')),
+        '/blocked': (403, denied),
+        '/broken': (500, '<html><head><title>Oops</title></head><body>error</body></html>'),
+    }
+    srv = serve(_status_handler(routes), site)
+    base = f'http://127.0.0.1:{site}'
+    try:
+        c = crawl(base + '/', respect_robots=True)
+        rows = {r['url']: r for r in c.crawl_results}
+        issues = c.issue_detector.get_issues()
+        by_url = {}
+        for i in issues:
+            by_url.setdefault(i['url'], []).append(i['issue'])
+        result('robots.txt 403: the site is still crawled',
+               rows.get(base + '/a', {}).get('status_code') == 200
+               and not any(r.get('error_type') == 'blocked_by_robots' for r in rows.values()),
+               str({u: r.get('status_code') for u, r in rows.items()}))
+        refused = [i for i in issues if i['issue'] == 'robots.txt returned 403']
+        result('robots.txt 403: one warning on the robots.txt URL',
+               len(refused) == 1 and refused[0]['url'] == base + '/robots.txt'
+               and refused[0]['type'] == 'warning', str(refused))
+        result('a 403 page reports only its status, no page checks',
+               by_url.get(base + '/blocked') == ['403 Client Error'], str(by_url.get(base + '/blocked')))
+        result('a 500 page reports only its status, no page checks',
+               by_url.get(base + '/broken') == ['500 Server Error'], str(by_url.get(base + '/broken')))
+        result('a normal page still gets its page checks',
+               'Thin Content' in by_url.get(base + '/a', []), str(by_url.get(base + '/a')))
+
+        listed = crawl(base + '/', url_list=[base + '/a'], respect_robots=True)
+        result('robots.txt 403: list mode fetches the listed URL',
+               [r.get('status_code') for r in listed.crawl_results] == [200],
+               str([(r['url'], r.get('status_code'), r.get('error_type')) for r in listed.crawl_results]))
+
+        cached = bool(c._robots_cache)
+        c._reset_state()
+        result('robots.txt is read afresh each crawl (the cache resets with the crawl state)',
+               cached and not c._robots_cache)
+
+        routes['/robots.txt'] = (200, 'User-agent: *\nDisallow: /a\n')
+        again = crawl(base + '/', url_list=[base + '/a'], respect_robots=True)
+        again_issues = again.issue_detector.get_issues()
+        result('once robots.txt is readable, a disallowed listed URL says "Blocked by robots.txt"',
+               [r.get('error_type') for r in again.crawl_results] == ['blocked_by_robots']
+               and [i['issue'] for i in again_issues if i['url'] == base + '/a'] == ['Blocked by robots.txt']
+               and not [i for i in again_issues if i['issue'].startswith('robots.txt returned')],
+               str([(i['url'], i['issue']) for i in again_issues]))
+    finally:
+        srv.shutdown()
+
+    dead = crawl('http://127.0.0.1:9/', url_list=['http://127.0.0.1:9/'])
+    dead_issues = [i['issue'] for i in dead.issue_detector.get_issues()]
+    result('a URL with no response reports only the error, no page checks',
+           len(dead_issues) == 1 and dead_issues[0] in ('Connection Refused', 'Connection Error', 'No Response'),
+           str(dead_issues))
+
+
 def test_agent_readiness_detection():
     """Marketwake: WebMCP tools are detected and reported, never called."""
     import json
@@ -2204,6 +2302,7 @@ def test_agent_readiness_detection():
 
 TESTS = (
     test_cross_domain_redirect,
+    test_blocked_pages_and_refused_robots_txt,
     test_external_images,
     test_sitemap_discovery_is_async,
     test_max_urls_counts_pages_not_images,

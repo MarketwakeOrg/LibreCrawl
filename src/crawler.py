@@ -593,6 +593,9 @@ class WebCrawler:
         self._head_status_cache.clear()
         self._synthesized_urls.clear()
         self.sitemap_urls = set()
+        # Marketwake: fetch robots.txt afresh for every crawl, so a changed
+        # file (or a 403 that has since cleared) is not carried over
+        self._robots_cache.clear()
         self.stats = {
             'discovered': 0,
             'crawled': 0,
@@ -2050,7 +2053,12 @@ class WebCrawler:
                     # RobotFileParser to set disallow_all=True and block everything.
                     response = self.session.get(robots_url, timeout=10)
                     if response.status_code in (401, 403):
-                        rp.disallow_all = True
+                        # Marketwake: a site that refuses robots.txt to us
+                        # has not said "disallow everything"; Google treats
+                        # a 4xx robots.txt as no rules. Crawl on, and report
+                        # the refusal, which usually means we are blocked.
+                        rp.allow_all = True
+                        self._report_robots_refused(robots_url, response.status_code)
                     elif response.status_code >= 400:
                         rp.allow_all = True
                     else:
@@ -2065,6 +2073,24 @@ class WebCrawler:
 
         except Exception:
             return True
+
+    def _report_robots_refused(self, robots_url, status_code):
+        """Marketwake: one site issue when robots.txt answers 401 or 403."""
+        if not self.issue_detector:
+            return
+        reason = 'Unauthorized' if status_code == 401 else 'Forbidden'
+        issue = {
+            'url': robots_url,
+            'type': 'warning',
+            'category': 'Technical',
+            'issue': f'robots.txt returned {status_code}',
+            'details': (f'robots.txt answered {status_code} {reason} to LibreCrawl, so its rules '
+                        'could not be read. The crawl went ahead as if there were no rules, as '
+                        'Google does. The site may be blocking this crawler: check other 401 and '
+                        '403 rows, and the file in a browser.'),
+        }
+        with self.issue_detector.issues_lock:
+            self.issue_detector.detected_issues.append(issue)
 
     def _run_pagespeed_analysis(self):
         """Run PageSpeed analysis on selected pages"""
