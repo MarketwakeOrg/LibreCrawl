@@ -136,6 +136,9 @@ class IssueDetector:
         with self.issues_lock:
             self.detected_issues.extend(issues)
 
+    def _page_checks_on(self):
+        return 'page-checks' not in self.disabled_check_packs
+
     def _check_redirect_response_issues(self, result, issues):
         """Issues for a 3xx response that was not followed (Marketwake)"""
         url = result.get('url', '')
@@ -199,7 +202,8 @@ class IssueDetector:
         if not meta_desc:
             issues.append({
                 'url': url,
-                'type': 'error',
+                # Marketwake (21 Dec): warning, not error; Google writes a snippet without one
+                'type': 'warning',
                 'category': 'SEO',
                 'issue': 'Missing Meta Description',
                 'details': 'Page has no meta description'
@@ -245,7 +249,8 @@ class IssueDetector:
         elif (result.get('h1_count') or 0) > 1:
             issues.append({
                 'url': url,
-                'type': 'warning',
+                # Marketwake (21 Dec): info; Google says there is no ideal number of H1s
+                'type': 'info',
                 'category': 'SEO',
                 'issue': 'Multiple H1 Tags',
                 'details': f"Page has {result['h1_count']} H1 headings (recommended: one)"
@@ -414,7 +419,8 @@ class IssueDetector:
         decorative = [img for img in images
                       if has_alt_attribute(img) and not (img.get('alt') or '').strip()]
 
-        if missing:
+        # Marketwake: the page-checks pack reports alt text by image type instead
+        if missing and not self._page_checks_on():
             detail = f'{len(missing)} of {len(images)} images have no alt attribute'
             if decorative:
                 count = len(decorative)
@@ -445,7 +451,8 @@ class IssueDetector:
         if not result.get('twitter_tags'):
             issues.append({
                 'url': url,
-                'type': 'warning',
+                # Marketwake (21 Dec): info; X falls back to Open Graph tags
+                'type': 'info',
                 'category': 'Social',
                 'issue': 'Missing Twitter Card Tags',
                 'details': 'Page has no Twitter Card tags'
@@ -458,7 +465,9 @@ class IssueDetector:
         if not result.get('json_ld') and not result.get('schema_org'):
             issues.append({
                 'url': url,
-                'type': 'error',
+                # Marketwake (21 Dec): info; a page without schema is not broken
+                # (the page-checks pack reports Invalid JSON-LD)
+                'type': 'info',
                 'category': 'Structured Data',
                 'issue': 'No Structured Data',
                 'details': 'Page has no JSON-LD or Schema.org markup'
@@ -487,7 +496,8 @@ class IssueDetector:
                 'details': f'Page took {response_time}ms to respond (recommended: <1000ms)'
             })
 
-        if page_size > 3 * 1024 * 1024:
+        # Marketwake: the page-checks pack reports HTML over 2 MB (Googlebot's limit) instead
+        if page_size > 3 * 1024 * 1024 and not self._page_checks_on():
             issues.append({
                 'url': url,
                 'type': 'error',
@@ -523,7 +533,8 @@ class IssueDetector:
         if source:
             issues.append({
                 'url': url,
-                'type': 'error',
+                # Marketwake (21 Dec): warning; nofollow is often deliberate
+                'type': 'warning',
                 'category': 'Indexability',
                 'issue': 'Nofollow Tag Present',
                 'details': f'Links on this page are NOT followed by search engines - '

@@ -18,3 +18,9 @@ def load():
     agentic = importlib.import_module('agentic_check')
     transport = importlib.import_module('transport_check')
     return agentic, transport, sys.modules['url_safety']
+
+
+def load_page_checks():
+    if _DIR not in sys.path:
+        sys.path.append(_DIR)
+    return importlib.import_module('page_checks')

@@ -748,7 +748,7 @@ body {
     width: 170px;
 }
 
-#overviewTable th[data-col="status_code"],
+/* Marketwake: status_code uses the 130px default so "301 → 200" fits */
 #overviewTable th[data-col="javascript_rendered"] {
     width: 100px;
 }
