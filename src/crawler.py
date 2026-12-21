@@ -784,7 +784,9 @@ class WebCrawler:
             # recomputed when the resumed crawl finishes, so the ones from
             # the earlier run are dropped rather than saved a second time.
             loaded_issues = load_crawl_issues(crawl_id)
-            recomputed = RECOMPUTED_AT_FINISH
+            # Marketwake: site check packs run again at the finish too
+            from src.checks import default_registry
+            recomputed = RECOMPUTED_AT_FINISH | default_registry.site_issue_names()
             if any(i.get('issue') in recomputed for i in loaded_issues):
                 from src.crawl_db import delete_issues_by_name
                 delete_issues_by_name(crawl_id, recomputed)
@@ -1755,6 +1757,7 @@ class WebCrawler:
                 complete_link_statuses(self.crawl_id)
 
             self._run_crawl_analysis()
+            self._run_site_checks()
 
         # Save final data and set appropriate status
         if saving:
@@ -1834,6 +1837,59 @@ class WebCrawler:
             print(f"Crawl analysis failed: {e}")
             import traceback
             traceback.print_exc()
+
+    # Marketwake: at most this many sites get site checks in one list-mode crawl,
+    # and the checks get this long in total before the crawl finishes without them
+    MAX_SITE_CHECK_ROOTS = 3
+    SITE_CHECK_TIME_LIMIT = 120
+
+    def _site_check_roots(self):
+        if not self.config.get('list_mode'):
+            return [self.base_url] if self.base_url else []
+        roots = []
+        with self.results_lock:
+            urls = [r.get('url') for r in self.crawl_results if not r.get('link_check_only')]
+        for url in urls:
+            parsed = urlparse(url or '')
+            root = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else ''
+            if root and root not in roots:
+                roots.append(root)
+                if len(roots) >= self.MAX_SITE_CHECK_ROOTS:
+                    break
+        return roots
+
+    def _run_site_checks(self):
+        """Site check packs (src/checks/packs/site_*.py): run once per site
+        root at the end of the crawl. They make their own requests (robots.txt,
+        llms.txt, TLS, a few headers), so they are time-boxed: past the limit
+        the crawl finishes without them rather than waiting."""
+        if not self.issue_detector:
+            return
+        from src.checks import default_registry
+        disabled = self.config.get('disabled_check_packs') or []
+        roots = self._site_check_roots()
+        if not roots or not default_registry.packs('site', disabled):
+            return
+        started = time.time()
+        print(f"Running site checks for {', '.join(roots)}...")
+        user_agent = self.config.get('user_agent') or ''
+        out = []
+
+        def work():
+            out.extend(default_registry.run_site_packs(roots, disabled, user_agent=user_agent))
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        worker.join(self.SITE_CHECK_TIME_LIMIT)
+        if worker.is_alive():
+            print(f"Site checks did not finish within {self.SITE_CHECK_TIME_LIMIT}s; skipped")
+            return
+        findings = [f for f in out if not self.issue_detector._should_exclude(f.get('url', ''))]
+        if findings:
+            with self.issue_detector.issues_lock:
+                self.issue_detector.detected_issues.extend(findings)
+            self._take_new_issues()
+        print(f"Site checks complete in {time.time() - started:.1f}s: {len(findings)} issues")
 
     def _persist_analysis(self):
         """Write the end-of-crawl fields to rows saved earlier in the crawl.

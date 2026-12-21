@@ -123,6 +123,9 @@ def crawl(url, timeout=120, url_list=None, **config):
         'delay': 0.02, 'concurrency': 5, 'max_urls': 200, 'max_depth': 4,
         'crawl_external': False, 'crawl_images': False,
         'discover_sitemaps': False, 'respect_robots': False,
+        # Marketwake: site check packs make their own requests; tests that
+        # want them pass disabled_check_packs=[]
+        'disabled_check_packs': ['site-agent-access', 'site-security'],
     })
     # Same path as the app, so session settings such as the proxy are applied
     crawler.update_config(config)
@@ -2264,6 +2267,102 @@ def test_followed_redirects_report_their_first_code():
     result('stored rows are unchanged', all(u['status_code'] == 200 for u in urls[:4]))
 
 
+def test_site_check_packs():
+    """Marketwake: site check packs (claude-seo's agentic_check and
+    transport_check, vendored) run once per site at the end of a crawl, send
+    the crawl's user agent, and report AI crawler access and security as
+    ordinary issues on the site root."""
+    site = BASE_PORT + 54
+    seen_agents = []
+    routes = {
+        '/robots.txt': 'User-agent: GPTBot\nDisallow: /\n\nUser-agent: OAI-SearchBot\nDisallow: /\n\n'
+                       'User-agent: *\nAllow: /\n',
+        '/': html('<a href="/a">a</a> ' + 'word ' * 200),
+        '/a': html('<p>page a</p> ' + 'word ' * 200),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            seen_agents.append(self.headers.get('User-Agent', ''))
+            body = routes.get(self.path)
+            data = (body or 'not found').encode()
+            self.send_response(200 if body else 404)
+            self.send_header('Content-Type', 'text/plain' if self.path.endswith('.txt') else 'text/html')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_HEAD = do_GET
+
+    saved = {k: os.environ.get(k) for k in ('CLAUDE_SEO_LOCAL_TARGETS', 'NO_PROXY', 'no_proxy')}
+    os.environ['CLAUDE_SEO_LOCAL_TARGETS'] = '127.0.0.1'
+    os.environ['NO_PROXY'] = os.environ['no_proxy'] = '127.0.0.1,localhost'
+    srv = serve(Handler, site)
+    base = f'http://127.0.0.1:{site}'
+    agent = 'MarketwakeCrawler/1.0 (+https://marketwake.com)'
+    try:
+        c = crawl(base + '/', disabled_check_packs=[], user_agent=agent)
+        site_issues = [i for i in c.issue_detector.get_issues()
+                       if i.get('pack') in ('site-agent-access', 'site-security')]
+        by_id = {i['check_id']: i for i in site_issues}
+        result('site checks run once, on the site root',
+               site_issues and all(i['url'] == base + '/' for i in site_issues)
+               and len(by_id) == len(site_issues), str([(i['url'], i['check_id']) for i in site_issues]))
+        summary = by_id.get('SAA-001', {})
+        blocked = {a['token'] for a in summary.get('evidence', {}).get('agents', []) if not a['allowed']}
+        result('AI crawler access summary lists the blocked crawlers',
+               blocked == {'GPTBot', 'OAI-SearchBot'}, str(summary.get('details')))
+        result('a blocked AI search crawler is a warning',
+               by_id.get('SAA-002', {}).get('type') == 'warning'
+               and 'OAI-SearchBot' in by_id.get('SAA-002', {}).get('details', ''), str(by_id.get('SAA-002')))
+        result('llms.txt (a proposal) is info at most',
+               by_id.get('SAA-007', {}).get('type') == 'info', str(by_id.get('SAA-007')))
+        result('no HTTPS redirect is an error in the Security category',
+               by_id.get('SEC-009', {}).get('type') == 'error'
+               and by_id.get('SEC-009', {}).get('category') == 'Security', str(by_id.get('SEC-009')))
+        result('low-severity header gaps are info',
+               by_id.get('SEC-017', {}).get('type') == 'info', str(by_id.get('SEC-017')))
+        result('site checks send the crawl user agent',
+               seen_agents and all(a.startswith('MarketwakeCrawler/1.0') for a in seen_agents),
+               str(sorted(set(seen_agents))))
+        result('page packs and page issues are unchanged by site packs',
+               not any(i.get('pack', '').startswith('site-') and i['url'] != base + '/'
+                       for i in c.issue_detector.get_issues()))
+
+        off = crawl(base + '/', user_agent=agent)
+        result('switched off with disabled_check_packs, as in the other tests',
+               not [i for i in off.issue_detector.get_issues() if i.get('pack', '').startswith('site-')])
+
+        from src.checks import default_registry
+        names = default_registry.site_issue_names()
+        result('a resumed crawl recomputes site findings rather than duplicating them',
+               'AI crawler access summary' in names and 'HSTS header missing' in names)
+
+        listed = crawl(base + '/a', url_list=[base + '/a', base + '/'], disabled_check_packs=[],
+                       user_agent=agent)
+        roots = {i['url'] for i in listed.issue_detector.get_issues() if i.get('pack', '').startswith('site-')}
+        result('list mode checks each site once', roots == {base + '/'}, str(roots))
+    finally:
+        srv.shutdown()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    unsafe = crawl('http://127.0.0.1:9/', url_list=['http://127.0.0.1:9/'], disabled_check_packs=[])
+    unsafe_site = [i['check_id'] for i in unsafe.issue_detector.get_issues()
+                   if i.get('pack', '').startswith('site-')]
+    result('a refused or dead site does not break the crawl, and gets one finding per pack',
+           not unsafe.is_running and len(unsafe.crawl_results) == 1
+           and sorted(unsafe_site) == ['SAA-012', 'SEC-028'], str(unsafe_site))
+
+
 def test_agent_readiness_detection():
     """Marketwake: WebMCP tools are detected and reported, never called."""
     import json
@@ -2525,12 +2624,15 @@ def test_check_registry_findings_and_url_keys():
         auth_db.init_db()
         crawl_db.init_crawl_tables()
 
+        site_packs = ['site-agent-access', 'site-security']
+
         def saved_crawl(**extra):
             crawler = WebCrawler()
             crawler.config.update({
                 'delay': 0.02, 'concurrency': 5, 'max_urls': 50, 'max_depth': 2,
                 'crawl_external': False, 'crawl_images': False,
-                'discover_sitemaps': False, 'respect_robots': False, **extra})
+                'discover_sitemaps': False, 'respect_robots': False,
+                'disabled_check_packs': site_packs, **extra})
             crawler.batch_save_size = 1
             ok, message = crawler.start_crawl(base + '/', user_id=1, session_id='registry-session')
             assert ok, message
@@ -2560,9 +2662,9 @@ def test_check_registry_findings_and_url_keys():
         snapshot = json.loads(crawl_row.get('checks_snapshot') or '[]')
         result('registry: the crawl records which packs and versions ran',
                [(p['pack'], p['version']) for p in snapshot]
-               == [(p.id, p.version) for p in default_registry.packs()], str(snapshot))
+               == [(p.id, p.version) for p in default_registry.packs(disabled=site_packs)], str(snapshot))
 
-        second = saved_crawl(disabled_check_packs=['agent-readiness'])
+        second = saved_crawl(disabled_check_packs=['agent-readiness'] + site_packs)
         later = crawl_db.load_crawl_issues(second.crawl_id)
         snapshot = json.loads((crawl_db.get_crawl_by_id(second.crawl_id) or {}).get('checks_snapshot') or '[]')
         result('registry: a crawl can switch a pack off',
@@ -2601,6 +2703,7 @@ TESTS = (
     test_cross_domain_redirect,
     test_blocked_pages_and_refused_robots_txt,
     test_followed_redirects_report_their_first_code,
+    test_site_check_packs,
     test_external_images,
     test_sitemap_discovery_is_async,
     test_max_urls_counts_pages_not_images,
