@@ -139,6 +139,8 @@ async function loadCrawlFromDashboard(crawlId) {
         updateStatusCodesTable();
         updateCrawlButtons();
         updateStatus(`Loaded: ${statusData.urls?.length || 0} URLs`);
+        // Marketwake: the health score panel (app.js)
+        if (typeof refreshHealthScore === 'function') refreshHealthScore();
 
         showNotification('Crawl loaded successfully', 'success');
 
@@ -216,6 +218,7 @@ async function resumeCrawlFromDashboard(crawlId) {
         updateFilterCounts();
         updateStatusCodesTable();
         updateStatus('Crawl resumed');
+        if (typeof refreshHealthScore === 'function') refreshHealthScore();
 
         showNotification('Crawl resumed successfully', 'success');
 

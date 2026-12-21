@@ -2088,7 +2088,11 @@ async function refreshHealthScore() {
 
         const list = document.createElement('div');
         list.className = 'health-score-categories';
-        Object.entries(score.categories || {}).forEach(([name, cat]) => {
+        // Fixed order (the JSON arrives with its keys sorted alphabetically)
+        const order = ['Availability', 'Indexability', 'Content', 'Experience', 'AI Search'];
+        const cats = score.categories || {};
+        const names = order.filter(n => n in cats).concat(Object.keys(cats).filter(n => !order.includes(n)));
+        names.map(n => [n, cats[n]]).forEach(([name, cat]) => {
             const item = document.createElement('span');
             item.className = 'health-score-category';
             const top = (cat.top_issues || []).slice(0, 2).map(t => `${t.issue} (${t.pages})`).join(', ');
