@@ -1479,17 +1479,62 @@ def get_crawl(crawl_id):
         links = load_crawl_links(crawl_id)
         issues = load_crawl_issues(crawl_id)
 
+        # Marketwake: the health score, worked out and saved the first time
+        # an older finished crawl is opened
+        health = _crawl_health_score(crawl, urls, issues)
+        crawl.pop('health_score', None)
+
         return jsonify({
             'success': True,
             'crawl': crawl,
             'urls': urls,
             'links': links,
-            'issues': issues
+            'issues': issues,
+            'health_score': health,
         })
     except Exception as e:
         import traceback
         traceback.print_exc()
         return jsonify({'success': False, 'error': str(e)}), 500
+
+def _crawl_health_score(crawl, urls, issues):
+    """Marketwake: a crawl's saved health score, or one worked out now from its
+    data (saved too when the crawl has finished and the formula is current)."""
+    from src.core.health_score import FORMULA_VERSION, compute_health_score
+    from src.crawl_db import set_health_score
+    saved = crawl.get('health_score')
+    try:
+        saved = json.loads(saved) if isinstance(saved, str) else saved
+    except ValueError:
+        saved = None
+    if isinstance(saved, dict) and saved.get('version') == FORMULA_VERSION:
+        return saved
+    score = compute_health_score(urls, issues)
+    if crawl.get('status') == 'completed':
+        set_health_score(crawl['id'], score)
+    return score
+
+
+@app.route('/api/health_score')
+@login_required
+def health_score():
+    """Marketwake: the health score of this session's crawl, live or loaded."""
+    try:
+        crawler = get_or_create_crawler()
+        if crawler.crawl_results:
+            return jsonify({'success': True, 'crawl_id': crawler.crawl_id,
+                            'running': crawler.is_running,
+                            'health_score': crawler.current_health_score()})
+        if crawler.crawl_id:
+            from src.crawl_db import get_health_score
+            saved = get_health_score(crawler.crawl_id)
+            if saved:
+                return jsonify({'success': True, 'crawl_id': crawler.crawl_id,
+                                'running': False, 'health_score': saved})
+        return jsonify({'success': False, 'error': 'No crawl data'})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
 
 @app.route('/api/crawls/<int:crawl_id>/load', methods=['POST'])
 @login_required

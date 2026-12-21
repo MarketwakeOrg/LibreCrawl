@@ -2486,6 +2486,118 @@ def test_page_check_pack():
            and found.get('Moderate Page Size') == 'warning' and 'Large Page Size' not in found, str(found))
 
 
+def test_health_score():
+    """Marketwake: the health score agreed on 21 Dec 2026 (src/core/health_score.py).
+    Known answers worked out by hand from the formula."""
+    from src.core import health_score as hs
+
+    def page(n, indexable=True, status=200, ctype='text/html'):
+        return {'url': f'https://e.au/{n}', 'is_internal': True, 'status_code': status,
+                'content_type': ctype, 'indexability': 'Indexable' if indexable else 'Non-Indexable'}
+
+    rows = [page(1), page(2), page(3), page(4, indexable=False),
+            page(5, status=404), page('img.png', ctype='image/png'),
+            {'url': 'https://other.au/', 'is_internal': False, 'status_code': 200, 'content_type': 'text/html'}]
+    issue = lambda n, name, cat, kind, **extra: {'url': f'https://e.au/{n}', 'issue': name,
+                                                  'category': cat, 'type': kind, **extra}
+    issues = [
+        issue(5, '404 Client Error', 'Technical', 'error'),            # Availability: 1 of 5 pages at 0
+        issue(1, 'Broken External Links', 'Links', 'warning'),         # Availability: 1 at 0.5
+        issue(1, 'Title Too Long', 'SEO', 'warning'),                  # Content: 1 of 3 indexable at 0.5
+        issue(1, 'Missing Meta Description', 'SEO', 'warning'),        # same page, still 0.5
+        issue(2, 'Missing H1 Tag', 'SEO', 'error'),                    # Content: page 2 at 0
+        issue(4, 'Missing H1 Tag', 'SEO', 'error'),                    # noindex page: not in Content scope
+        issue(4, 'Noindex Tag Present', 'Indexability', 'error'),      # excluded
+        issue(3, 'Missing Canonical URL', 'Technical', 'warning'),     # placed in Indexability by name
+        issue(3, 'Multiple H1 Tags', 'SEO', 'info'),                   # info never counts
+        issue('', 'HSTS header missing', 'Security', 'warning', pack='site-security'),   # Experience -3
+        issue('', 'HTTP does not redirect to HTTPS', 'Security', 'error', pack='site-security'),  # -10
+        issue(1, 'Mystery', 'Brand New Category', 'error'),            # unscored, reported
+    ]
+    score = hs.compute_health_score(rows, issues)
+    cats = {k: v['score'] for k, v in score['categories'].items()}
+    # Availability: 5 page URLs (4 HTML incl. noindex, 1 error row; the image is not a page):
+    #   pages 1..5 -> 0.5, 1, 1, 1, 0 -> 3.5/5 = 70
+    # Indexability: 4 HTML 2xx pages, page 3 warning -> 3.5/4 = 87.5 -> 88
+    # Content: 3 indexable pages -> 0.5, 0, 1 -> 1.5/3 = 50
+    # Experience: 4 pages all clean = 100, minus 10 and 3 = 87
+    # AI Search: 100
+    expected = {'Availability': 70, 'Indexability': 88, 'Content': 50, 'Experience': 87, 'AI Search': 100}
+    result('health score: category scores match the hand-worked answers', cats == expected, str(cats))
+    # Overall: (70*20 + 88*20 + 50*25 + 87*15 + 100*20) / 100 = 77.15 -> 77
+    result('health score: overall is the weighted average, with its band',
+           score['overall'] == 77 and score['band'] == 'Needs work' and score['version'] == hs.FORMULA_VERSION,
+           str((score['overall'], score['band'])))
+    result('health score: unknown issue categories are listed, not guessed',
+           score['unscored_issue_categories'] == ['Brand New Category'], str(score['unscored_issue_categories']))
+    top = score['categories']['Content']['top_issues']
+    result('health score: each category names the issues costing the most pages',
+           top[0] == {'issue': 'Missing H1 Tag', 'pages': 1} and len(top) == 3, str(top))
+
+    only_noindex = hs.compute_health_score([page(1, indexable=False)], [])
+    result('health score: a category with no pages in scope is left out and its weight shared',
+           only_noindex['categories']['Content']['score'] is None and only_noindex['overall'] == 100,
+           str(only_noindex['overall']))
+    result('health score: no pages at all gives no score',
+           hs.compute_health_score([], [])['overall'] is None)
+    result('health score: bands at their edges',
+           (hs.band(90), hs.band(89), hs.band(70), hs.band(69)) == ('Good', 'Needs work', 'Needs work', 'Poor'))
+
+    os.environ.setdefault('LOCAL_MODE', 'true')
+    import main as app_module
+    from src.core.issue_detector import IssueDetector
+    client = app_module.app.test_client()
+    with client.session_transaction() as s:
+        s['user_id'] = 1
+        s['username'] = 'fixture'
+        s['tier'] = 'admin'
+    client.get('/api/crawl_status?stats_only=1')
+    with client.session_transaction() as s:
+        session_crawler = app_module.crawler_instances[s['session_id']]['crawler']
+    session_crawler.crawl_results = rows
+    session_crawler.issue_detector = IssueDetector()
+    session_crawler.issue_detector.detected_issues = list(issues)
+    body = client.get('/api/health_score').get_json() or {}
+    result('health score: /api/health_score serves the session crawl\'s score',
+           body.get('success') and body['health_score']['overall'] == 77, str(body)[:200])
+    session_crawler.crawl_results = []
+
+    # Saved with the crawl at the end, and served by the API
+    site = BASE_PORT + 56
+    routes = {'/': html('<a href="/a">a</a> <a href="/gone">g</a> ' + 'word ' * 400),
+              '/a': html('<p>a</p> ' + 'word ' * 400)}
+    srv = serve(make_handler(routes), site)
+    import tempfile
+    tmp = tempfile.TemporaryDirectory()
+    from src import auth_db, crawl_db
+    saved = (auth_db.DB_FILE, crawl_db.DB_FILE)
+    try:
+        auth_db.DB_FILE = crawl_db.DB_FILE = os.path.join(tmp.name, 'hs.db')
+        auth_db.init_db()
+        crawl_db.init_crawl_tables()
+        crawler = WebCrawler()
+        crawler.config.update({'delay': 0.02, 'concurrency': 3, 'max_urls': 20, 'max_depth': 2,
+                               'crawl_external': False, 'crawl_images': False,
+                               'discover_sitemaps': False, 'respect_robots': False,
+                               'disabled_check_packs': ['site-agent-access', 'site-security']})
+        ok, message = crawler.start_crawl(f'http://127.0.0.1:{site}/', user_id=1, session_id='hs-session')
+        assert ok, message
+        deadline = time.time() + 120
+        while crawler.is_running and time.time() < deadline:
+            time.sleep(0.1)
+        stored = crawl_db.get_health_score(crawler.crawl_id)
+        result('health score: saved with the crawl when it finishes',
+               stored and stored == crawler.health_score and stored['overall'] is not None
+               and stored['categories']['Availability']['pages'] == 3
+               and stored['categories']['Availability']['top_issues'][0]['issue'] in
+               ('404 Client Error', 'Broken Internal Links'),
+               str(stored and {k: v['score'] for k, v in stored['categories'].items()}))
+    finally:
+        auth_db.DB_FILE, crawl_db.DB_FILE = saved
+        srv.shutdown()
+        tmp.cleanup()
+
+
 def test_agent_readiness_detection():
     """Marketwake: WebMCP tools are detected and reported, never called."""
     import json
@@ -2828,6 +2940,7 @@ TESTS = (
     test_followed_redirects_report_their_first_code,
     test_site_check_packs,
     test_page_check_pack,
+    test_health_score,
     test_external_images,
     test_sitemap_discovery_is_async,
     test_max_urls_counts_pages_not_images,

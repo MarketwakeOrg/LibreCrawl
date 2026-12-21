@@ -1788,6 +1788,7 @@ class WebCrawler:
 
             self._run_crawl_analysis()
             self._run_site_checks()
+            self._compute_health_score()
 
         # Save final data and set appropriate status
         if saving:
@@ -1920,6 +1921,34 @@ class WebCrawler:
                 self.issue_detector.detected_issues.extend(findings)
             self._take_new_issues()
         print(f"Site checks complete in {time.time() - started:.1f}s: {len(findings)} issues")
+
+    def current_health_score(self):
+        """Marketwake: the health score of the crawl held in memory (live or loaded)."""
+        from src.core.health_score import compute_health_score
+        with self.results_lock:
+            rows = list(self.crawl_results)
+        issues = self.issue_detector.get_issues() if self.issue_detector else []
+        return compute_health_score(rows, issues)
+
+    def _compute_health_score(self):
+        """Marketwake: score the finished crawl and save the score with it."""
+        try:
+            if self.headless and self.crawl_id:
+                # A headless crawl keeps its issues in the database, not in memory
+                from src.crawl_db import load_crawl_issues
+                from src.core.health_score import compute_health_score
+                self._save_batch_to_db(force=True)
+                with self.results_lock:
+                    rows = list(self.crawl_results)
+                self.health_score = compute_health_score(rows, load_crawl_issues(self.crawl_id))
+            else:
+                self.health_score = self.current_health_score()
+            print(f"Health score: {self.health_score.get('overall')} ({self.health_score.get('band')})")
+            if self.db_save_enabled and self.crawl_id:
+                from src.crawl_db import set_health_score
+                set_health_score(self.crawl_id, self.health_score)
+        except Exception as e:
+            print(f"Health score failed: {e}")
 
     def _persist_analysis(self):
         """Write the end-of-crawl fields to rows saved earlier in the crawl.
