@@ -205,6 +205,7 @@ async function initializeApp() {
             updateFilterCounts();
             updateStatusCodesTable();
             updateCrawlButtons();
+            refreshHealthScore();
 
             // Check if the crawl is currently running (resumed from dashboard)
             if (data.status === 'running') {
@@ -612,6 +613,7 @@ function pollCrawlProgress() {
             } else if (data.status === 'completed') {
                 stopCrawl();
                 updateStatus('Crawl completed');
+                refreshHealthScore();
                 // Update visualization one final time when crawl completes
                 if (typeof loadVisualizationData === 'function') {
                     loadVisualizationData();
@@ -2059,7 +2061,53 @@ function updateIssuesTable(issues) {
     }
 }
 
+// Marketwake: the health score panel at the top of the Overview tab.
+// Text only (textContent), so nothing from a crawl can inject markup.
+async function refreshHealthScore() {
+    const panel = document.getElementById('healthScorePanel');
+    if (!panel) return;
+    try {
+        const response = await fetch('/api/health_score');
+        const data = await response.json();
+        const score = data && data.success ? data.health_score : null;
+        if (!score || score.overall === null || score.overall === undefined) {
+            panel.hidden = true;
+            return;
+        }
+        panel.textContent = '';
+        const main = document.createElement('div');
+        main.className = 'health-score-main';
+        const value = document.createElement('span');
+        value.className = 'health-score-value health-band-' + String(score.band || '').toLowerCase().replace(/\s+/g, '-');
+        value.textContent = score.overall;
+        const label = document.createElement('span');
+        label.className = 'health-score-label';
+        label.textContent = 'Health score: ' + (score.band || '') + (data.running ? ' (so far)' : '');
+        main.append(value, label);
+        panel.appendChild(main);
+
+        const list = document.createElement('div');
+        list.className = 'health-score-categories';
+        Object.entries(score.categories || {}).forEach(([name, cat]) => {
+            const item = document.createElement('span');
+            item.className = 'health-score-category';
+            const top = (cat.top_issues || []).slice(0, 2).map(t => `${t.issue} (${t.pages})`).join(', ');
+            item.title = cat.score === null ? 'No pages in scope'
+                : `${cat.pages} pages scored, ${cat.weight}% of the overall score` + (top ? `. Main issues: ${top}` : '');
+            item.textContent = `${name} ${cat.score === null ? 'n/a' : cat.score}`;
+            list.appendChild(item);
+        });
+        panel.appendChild(list);
+        panel.hidden = false;
+    } catch (error) {
+        console.error('Health score:', error);
+        panel.hidden = true;
+    }
+}
+
 function clearAllTables() {
+    const healthPanel = document.getElementById('healthScorePanel');
+    if (healthPanel) healthPanel.hidden = true;
     // Clear virtual scrollers if they exist
     if (virtualScrollers.overview) {
         virtualScrollers.overview.clear();

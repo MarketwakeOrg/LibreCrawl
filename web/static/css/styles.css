@@ -693,6 +693,55 @@ body {
 }
 
 /* Tables */
+/* Marketwake: health score panel above the Overview table */
+.health-score-panel {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 24px;
+    padding: 12px 16px;
+    margin-bottom: 12px;
+    border-radius: 10px;
+    background: rgba(124, 58, 237, 0.08);
+}
+
+.health-score-panel[hidden] {
+    display: none;
+}
+
+.health-score-main {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+}
+
+.health-score-value {
+    font-size: 28px;
+    font-weight: 800;
+}
+
+.health-band-good { color: #10b981; }
+.health-band-needs-work { color: #f59e0b; }
+.health-band-poor { color: #ef4444; }
+
+.health-score-label {
+    font-weight: 600;
+}
+
+.health-score-categories {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.health-score-category {
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(124, 58, 237, 0.12);
+    font-size: 13px;
+    cursor: help;
+}
+
 .table-container {
     flex: 1;
     overflow: auto;

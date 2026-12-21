@@ -190,6 +190,12 @@ def init_crawl_tables():
         except sqlite3.OperationalError:
             pass  # Column already exists
 
+        # Marketwake: migration: the crawl's health score (src/core/health_score.py)
+        try:
+            cursor.execute('ALTER TABLE crawls ADD COLUMN health_score TEXT')
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+
         # Migration: text sources for n-gram analysis
         try:
             cursor.execute('ALTER TABLE crawled_urls ADD COLUMN body_text TEXT')
@@ -961,6 +967,29 @@ def set_checks_snapshot(crawl_id, snapshot):
     except Exception as e:
         print(f"Error saving checks snapshot: {e}")
         return False
+
+def set_health_score(crawl_id, score):
+    """Marketwake: save a crawl's health score (a dict from compute_health_score)."""
+    try:
+        with get_db() as conn:
+            conn.execute('UPDATE crawls SET health_score = ? WHERE id = ?',
+                         (json.dumps(score), crawl_id))
+        return True
+    except Exception as e:
+        print(f"Error saving health score: {e}")
+        return False
+
+
+def get_health_score(crawl_id):
+    """Marketwake: a crawl's saved health score, or None if it has none yet."""
+    try:
+        with get_db() as conn:
+            row = conn.execute('SELECT health_score FROM crawls WHERE id = ?', (crawl_id,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+    except Exception as e:
+        print(f"Error reading health score: {e}")
+        return None
+
 
 def get_resume_data(crawl_id):
     """Get all data needed to resume a crawl"""
