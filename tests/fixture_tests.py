@@ -2598,6 +2598,83 @@ def test_health_score():
         tmp.cleanup()
 
 
+def test_audit_data_endpoint():
+    """Marketwake: /api/crawls/<id>/audit_data for the technical SEO audit plugin,
+    read with a read-only API key, and the crawl list filtered by domain."""
+    import tempfile
+    os.environ.setdefault('LOCAL_MODE', 'true')
+    import main as app_module
+    from src import auth_db, crawl_db, api_keys
+
+    site = BASE_PORT + 57
+    routes = {'/': html('<a href="/a">a</a> <a href="/gone">gone</a> <a href="/temp">t</a> '
+                        '<a href="/old">o</a> <a href="/gone">gone again</a> ' + 'word ' * 400),
+              '/old': (301, '/a'),
+              '/a': html('<a href="/gone">gone</a> ' + 'word ' * 400),
+              '/temp': (302, '/b'),
+              '/b': html('word ' * 400)}
+    srv = serve(make_handler(routes), site)
+    saved = (auth_db.DB_FILE, crawl_db.DB_FILE)
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        auth_db.DB_FILE = crawl_db.DB_FILE = os.path.join(tmp.name, 'audit.db')
+        auth_db.init_db()
+        crawl_db.init_crawl_tables()
+        api_keys.init_table()
+        with auth_db.get_db() as conn:
+            conn.execute("INSERT INTO users (id, username, email, password_hash, verified, tier) "
+                         "VALUES (1, 'auditor', 'a@example.test', 'x', 1, 'user')")
+        crawler = WebCrawler()
+        crawler.config.update({'delay': 0.02, 'concurrency': 3, 'max_urls': 20, 'max_depth': 2,
+                               'crawl_external': False, 'crawl_images': False,
+                               'discover_sitemaps': False, 'respect_robots': False,
+                               'disabled_check_packs': ['site-agent-access', 'site-security']})
+        ok, message = crawler.start_crawl(f'http://127.0.0.1:{site}/', user_id=1, session_id='audit-session')
+        assert ok, message
+        deadline = time.time() + 120
+        while crawler.is_running and time.time() < deadline:
+            time.sleep(0.1)
+        other = crawl_db.create_crawl(1, 's2', 'http://www.other.example.test/', 'www.other.example.test', {})
+
+        key = api_keys.create_key('Audit plugin', 1)
+        auth = {'Authorization': f'Bearer {key}'}
+        client = app_module.app.test_client()
+
+        body = client.get(f'/api/crawls/{crawler.crawl_id}/audit_data', headers=auth).get_json() or {}
+        reports = {r['issue']: r for r in body.get('reports', [])}
+        result('audit data: readable with a read-only API key, with crawl facts and settings',
+               body.get('success') and body['crawl']['html_pages'] == 3
+               and body['settings'].get('max_depth') == 2, str(body.get('crawl')))
+        broken = reports.get('404 Client Error', {})
+        result('audit data: each issue type has its count and URLs with their status',
+               broken.get('count') == 1 and broken['urls'][0]['status'] == 404
+               and broken['urls'][0]['url'].endswith('/gone') and broken.get('urls_complete'),
+               str(broken))
+        temp = reports.get('Temporary Redirect', {})
+        result('audit data: a redirecting URL reports its own first-hop code and where it lands',
+               temp.get('count') == 1 and temp['urls'][0]['status'] == 302
+               and temp['urls'][0].get('final_url', '').endswith('/b')
+               and temp['urls'][0].get('final_status') == 200, str(temp))
+        targets = body.get('broken_internal_link_targets', [])
+        # /old redirects to /a: not a linking page of its own. / links /gone twice: one page.
+        result('audit data: broken link targets list the pages linking to them',
+               len(targets) == 1 and targets[0]['url'].endswith('/gone')
+               and targets[0]['source_count'] == 2 and len(targets[0]['sources']) == 2, str(targets))
+        result('audit data: carries the health score',
+               (body.get('health_score') or {}).get('version') == 1, str(body.get('health_score'))[:100])
+
+        listed = client.get('/api/crawls/list?domain=other.example.test&status=running',
+                            headers=auth).get_json() or {}
+        result('crawl list: filtered by domain, with or without www',
+               [c['id'] for c in listed.get('crawls', [])] == [other], str(listed)[:200])
+        result('audit data: another user\'s or a missing crawl is not found',
+               client.get('/api/crawls/99999/audit_data', headers=auth).status_code == 404)
+    finally:
+        auth_db.DB_FILE, crawl_db.DB_FILE = saved
+        srv.shutdown()
+        tmp.cleanup()
+
+
 def test_agent_readiness_detection():
     """Marketwake: WebMCP tools are detected and reported, never called."""
     import json
@@ -2941,6 +3018,7 @@ TESTS = (
     test_site_check_packs,
     test_page_check_pack,
     test_health_score,
+    test_audit_data_endpoint,
     test_external_images,
     test_sitemap_discovery_is_async,
     test_max_urls_counts_pages_not_images,

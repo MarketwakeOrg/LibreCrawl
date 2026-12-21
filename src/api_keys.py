@@ -19,6 +19,7 @@ READ_ONLY_ENDPOINTS = frozenset({
     'list_crawls',
     'get_crawl',
     'crawl_stats',
+    'audit_data',  # Marketwake: the technical SEO audit plugin's data
 })
 
 

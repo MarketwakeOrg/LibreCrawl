@@ -1426,8 +1426,10 @@ def list_crawls():
         limit = request.args.get('limit', 50, type=int)
         offset = request.args.get('offset', 0, type=int)
         status_filter = request.args.get('status')
+        domain = request.args.get('domain')
 
-        crawls = get_user_crawls(user_id, limit=limit, offset=offset, status_filter=status_filter, is_admin=is_admin)
+        crawls = get_user_crawls(user_id, limit=limit, offset=offset, status_filter=status_filter,
+                                 is_admin=is_admin, domain=domain)
         total_count = get_crawl_count(user_id, is_admin=is_admin)
         for crawl in crawls:
             crawl['has_warc'] = os.path.isfile(warc_path_for_crawl(crawl['id']))
@@ -1513,6 +1515,97 @@ def _crawl_health_score(crawl, urls, issues):
     if crawl.get('status') == 'completed':
         set_health_score(crawl['id'], score)
     return score
+
+
+# Settings an audit states with its findings (from the crawl's config snapshot)
+AUDIT_SETTINGS = ('max_depth', 'max_urls', 'enable_javascript', 'user_agent', 'follow_redirects',
+                  'respect_robots', 'crawl_external', 'list_mode', 'delay', 'concurrency',
+                  'discover_sitemaps', 'disabled_check_packs')
+AUDIT_MAX_URLS_PER_ISSUE = 5000
+
+
+@app.route('/api/crawls/<int:crawl_id>/audit_data')
+@login_required
+def audit_data(crawl_id):
+    """Marketwake: what the technical SEO audit plugin needs from one crawl.
+
+    The crawl's dates and settings, its health score, every issue type with
+    its severity, category, count and URLs (with each URL's status), and the
+    broken internal link targets with the pages linking to them. No page
+    bodies or full link lists, so large crawls stay cheap.
+    """
+    try:
+        from src.crawl_db import (get_crawl_by_id, load_compare_rows, load_crawl_issues,
+                                  load_broken_link_targets, load_first_hop_statuses)
+        crawl = get_crawl_by_id(crawl_id)
+        if not crawl or not _can_access_crawl(crawl):
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
+
+        rows = load_compare_rows(crawl_id)
+        issues = load_crawl_issues(crawl_id)
+        # A redirecting URL reports its own (first hop) code, as in the UI and exports
+        status_of = {r['url']: r.get('status_code') for r in rows}
+        first_hops = load_first_hop_statuses(crawl_id)
+        status_of.update(first_hops)
+        # ...and where it lands, with that page's code: Follow Redirects files the
+        # target page's content (title, headings) under the redirecting URL
+        landing = {r['url']: (r.get('redirected_to'), r.get('status_code'))
+                   for r in rows if r['url'] in first_hops and r.get('redirected_to')}
+
+        groups = {}
+        for issue in issues:
+            name = issue.get('issue') or ''
+            group = groups.setdefault(name, {
+                'issue': name, 'type': issue.get('type'), 'category': issue.get('category'),
+                'check_id': issue.get('check_id'), 'pack': issue.get('pack'),
+                'count': 0, 'urls': [], '_seen': set()})
+            url = issue.get('url')
+            if url in group['_seen']:
+                continue
+            group['_seen'].add(url)
+            group['count'] += 1
+            if len(group['urls']) < AUDIT_MAX_URLS_PER_ISSUE:
+                entry = {'url': url, 'status': status_of.get(url),
+                         'details': (issue.get('details') or '')[:300]}
+                if url in landing:
+                    entry['final_url'], entry['final_status'] = landing[url]
+                group['urls'].append(entry)
+        reports = []
+        for group in groups.values():
+            group.pop('_seen')
+            group['urls_complete'] = len(group['urls']) >= group['count']
+            reports.append(group)
+        reports.sort(key=lambda g: (-g['count'], g['issue']))
+
+        config = crawl.get('config_snapshot') or {}
+        if isinstance(config, str):
+            try:
+                config = json.loads(config)
+            except ValueError:
+                config = {}
+        internal = [r for r in rows if r.get('is_internal') and not r.get('link_check_only')]
+        return jsonify({
+            'success': True,
+            'crawl': {
+                'id': crawl['id'], 'base_url': crawl.get('base_url'),
+                'base_domain': crawl.get('base_domain'), 'status': crawl.get('status'),
+                'started_at': crawl.get('started_at'), 'completed_at': crawl.get('completed_at'),
+                'urls_crawled': crawl.get('urls_crawled'),
+                'internal_urls': len(internal),
+                # distinct pages: a redirecting URL counts as the page it lands on
+                'html_pages': len({landing.get(r['url'], (r['url'],))[0] for r in internal
+                                   if 'html' in (r.get('content_type') or '').lower()
+                                   and 200 <= (r.get('status_code') or 0) < 300}),
+            },
+            'settings': {k: config.get(k) for k in AUDIT_SETTINGS if k in config},
+            'health_score': _crawl_health_score(crawl, rows, issues),
+            'reports': reports,
+            'broken_internal_link_targets': load_broken_link_targets(crawl_id),
+        })
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 
 @app.route('/api/health_score')
