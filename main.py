@@ -1536,14 +1536,21 @@ def audit_data(crawl_id):
     """
     try:
         from src.crawl_db import (get_crawl_by_id, load_compare_rows, load_crawl_issues,
-                                  load_broken_link_targets)
+                                  load_broken_link_targets, load_first_hop_statuses)
         crawl = get_crawl_by_id(crawl_id)
         if not crawl or not _can_access_crawl(crawl):
             return jsonify({'success': False, 'error': 'Crawl not found'}), 404
 
         rows = load_compare_rows(crawl_id)
         issues = load_crawl_issues(crawl_id)
+        # A redirecting URL reports its own (first hop) code, as in the UI and exports
         status_of = {r['url']: r.get('status_code') for r in rows}
+        first_hops = load_first_hop_statuses(crawl_id)
+        status_of.update(first_hops)
+        # ...and where it lands, with that page's code: Follow Redirects files the
+        # target page's content (title, headings) under the redirecting URL
+        landing = {r['url']: (r.get('redirected_to'), r.get('status_code'))
+                   for r in rows if r['url'] in first_hops and r.get('redirected_to')}
 
         groups = {}
         for issue in issues:
@@ -1558,8 +1565,11 @@ def audit_data(crawl_id):
             group['_seen'].add(url)
             group['count'] += 1
             if len(group['urls']) < AUDIT_MAX_URLS_PER_ISSUE:
-                group['urls'].append({'url': url, 'status': status_of.get(url),
-                                      'details': (issue.get('details') or '')[:300]})
+                entry = {'url': url, 'status': status_of.get(url),
+                         'details': (issue.get('details') or '')[:300]}
+                if url in landing:
+                    entry['final_url'], entry['final_status'] = landing[url]
+                group['urls'].append(entry)
         reports = []
         for group in groups.values():
             group.pop('_seen')
@@ -1582,8 +1592,10 @@ def audit_data(crawl_id):
                 'started_at': crawl.get('started_at'), 'completed_at': crawl.get('completed_at'),
                 'urls_crawled': crawl.get('urls_crawled'),
                 'internal_urls': len(internal),
-                'html_pages': sum(1 for r in internal if 'html' in (r.get('content_type') or '').lower()
-                                  and 200 <= (r.get('status_code') or 0) < 300),
+                # distinct pages: a redirecting URL counts as the page it lands on
+                'html_pages': len({landing.get(r['url'], (r['url'],))[0] for r in internal
+                                   if 'html' in (r.get('content_type') or '').lower()
+                                   and 200 <= (r.get('status_code') or 0) < 300}),
             },
             'settings': {k: config.get(k) for k in AUDIT_SETTINGS if k in config},
             'health_score': _crawl_health_score(crawl, rows, issues),

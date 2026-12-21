@@ -2607,8 +2607,12 @@ def test_audit_data_endpoint():
     from src import auth_db, crawl_db, api_keys
 
     site = BASE_PORT + 57
-    routes = {'/': html('<a href="/a">a</a> <a href="/gone">gone</a> ' + 'word ' * 400),
-              '/a': html('<a href="/gone">gone</a> ' + 'word ' * 400)}
+    routes = {'/': html('<a href="/a">a</a> <a href="/gone">gone</a> <a href="/temp">t</a> '
+                        '<a href="/old">o</a> <a href="/gone">gone again</a> ' + 'word ' * 400),
+              '/old': (301, '/a'),
+              '/a': html('<a href="/gone">gone</a> ' + 'word ' * 400),
+              '/temp': (302, '/b'),
+              '/b': html('word ' * 400)}
     srv = serve(make_handler(routes), site)
     saved = (auth_db.DB_FILE, crawl_db.DB_FILE)
     tmp = tempfile.TemporaryDirectory()
@@ -2639,14 +2643,20 @@ def test_audit_data_endpoint():
         body = client.get(f'/api/crawls/{crawler.crawl_id}/audit_data', headers=auth).get_json() or {}
         reports = {r['issue']: r for r in body.get('reports', [])}
         result('audit data: readable with a read-only API key, with crawl facts and settings',
-               body.get('success') and body['crawl']['html_pages'] == 2
+               body.get('success') and body['crawl']['html_pages'] == 3
                and body['settings'].get('max_depth') == 2, str(body.get('crawl')))
         broken = reports.get('404 Client Error', {})
         result('audit data: each issue type has its count and URLs with their status',
                broken.get('count') == 1 and broken['urls'][0]['status'] == 404
                and broken['urls'][0]['url'].endswith('/gone') and broken.get('urls_complete'),
                str(broken))
+        temp = reports.get('Temporary Redirect', {})
+        result('audit data: a redirecting URL reports its own first-hop code and where it lands',
+               temp.get('count') == 1 and temp['urls'][0]['status'] == 302
+               and temp['urls'][0].get('final_url', '').endswith('/b')
+               and temp['urls'][0].get('final_status') == 200, str(temp))
         targets = body.get('broken_internal_link_targets', [])
+        # /old redirects to /a: not a linking page of its own. / links /gone twice: one page.
         result('audit data: broken link targets list the pages linking to them',
                len(targets) == 1 and targets[0]['url'].endswith('/gone')
                and targets[0]['source_count'] == 2 and len(targets[0]['sources']) == 2, str(targets))

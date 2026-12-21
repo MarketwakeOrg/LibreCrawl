@@ -719,27 +719,58 @@ def load_compare_rows(crawl_id):
             analysis = _load_analysis(data.pop('analysis', None))
             data['indexability'] = analysis.get('indexability')
             data['indexability_status'] = analysis.get('indexability_status')
+            data['redirected_to'] = analysis.get('redirected_to')  # Marketwake: audit_data
             rows.append(data)
         return rows
 
 
+def load_first_hop_statuses(crawl_id):
+    """Marketwake: {url: first redirect hop's status} for the URLs that redirected,
+    so audits can report a redirecting URL's own code (see reported_status)."""
+    out = {}
+    with get_db() as conn:
+        cursor = conn.execute(
+            "SELECT url, redirects FROM crawled_urls WHERE crawl_id = ? "
+            "AND redirects IS NOT NULL AND redirects NOT IN ('', '[]')", (crawl_id,))
+        for url, raw in cursor:
+            try:
+                hops = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            first = hops[0] if hops and isinstance(hops[0], dict) else None
+            if first and first.get('status_code'):
+                out[url] = first['status_code']
+    return out
+
+
 def load_broken_link_targets(crawl_id, max_sources=10):
     """Marketwake: internal link targets that answered 4xx, 5xx or nothing, each
-    with its status, how many pages link to it and the first few of them."""
+    with its status, how many pages link to it and the first few of them.
+
+    A URL that redirected is not a linking page: with Follow Redirects on, its
+    row holds the target page's links, which the target already counts."""
     with get_db() as conn:
         cursor = conn.execute('''
             SELECT target_url, target_status, source_url FROM crawl_links
             WHERE crawl_id = ? AND is_internal = 1
               AND target_status IS NOT NULL AND (target_status >= 400 OR target_status = 0)
+              AND source_url NOT IN (
+                  SELECT url FROM crawled_urls WHERE crawl_id = ?
+                  AND redirects IS NOT NULL AND redirects NOT IN ('', '[]'))
             ORDER BY target_url, source_url
-        ''', (crawl_id,))
+        ''', (crawl_id, crawl_id))
         targets = {}
+        seen = {}
         for target, status, source in cursor:
             entry = targets.setdefault(target, {'url': target, 'status': status,
                                                 'source_count': 0, 'sources': []})
-            if source not in entry['sources'] and len(entry['sources']) < max_sources:
-                entry['sources'].append(source)
+            sources = seen.setdefault(target, set())
+            if source in sources:
+                continue
+            sources.add(source)
             entry['source_count'] += 1
+            if len(entry['sources']) < max_sources:
+                entry['sources'].append(source)
         return list(targets.values())
 
 
