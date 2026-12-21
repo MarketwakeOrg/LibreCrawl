@@ -630,17 +630,29 @@ class IssueDetector:
                 similar[j].append((similarity, i))
 
         # 3. One issue per page.
+        # Marketwake: a page's translations (hreflang, or a different <html lang>)
+        # are not duplicates of it, so they are left out of its partners.
+        from src.core.language_versions import LanguageVersions
+        versions = LanguageVersions(all_results)
         issues = []
         for idx, group in enumerate(groups):
-            partners = [(1.0, member['url'], True) for member in group]
+            similar_partners = []
             for similarity, j in similar.get(idx, ()):
-                partners.extend((similarity, other['url'], False) for other in groups[j])
-            if len(partners) < 2:
+                similar_partners.extend((similarity, other['url'], False) for other in groups[j])
+            if len(group) + len(similar_partners) < 2:
                 continue
-            partners.sort(key=lambda p: (-p[0], p[1]))
-            total = len(partners) - 1  # everything except the page itself
+            same_groups = versions.group([member['url'] for member in group], DUPLICATION_EXAMPLES_PER_PAGE)
             for page in group:
-                examples = [p for p in partners if p[1] != page['url']][:DUPLICATION_EXAMPLES_PER_PAGE]
+                same_count, same_shown = same_groups[page['url']]
+                others = ([p for p in similar_partners
+                           if not versions.same_page_in_other_language(page['url'], p[1])]
+                          if versions.active else similar_partners)
+                total = same_count + len(others)
+                if total < 1:
+                    continue
+                partners = [(1.0, url, True) for url in same_shown] + others
+                partners.sort(key=lambda p: (-p[0], p[1]))
+                examples = partners[:DUPLICATION_EXAMPLES_PER_PAGE]
                 described = '; '.join(
                     f"{url} (identical title, description and H1)" if identical
                     else f"{url} ({similarity * 100:.1f}% similar)"
