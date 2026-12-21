@@ -51,7 +51,7 @@ SEVERITY = {'Critical': 'error', 'High': 'error', 'Medium': 'warning',
 
 class SiteSecurityPack(Pack):
     id = 'site-security'
-    version = '1.0.0'
+    version = '1.0.1'
     scope = 'site'
     checks = tuple(CheckSpec(cid, title, CATEGORY, 'warning')
                    for cid, title in list(FINDINGS.values()) + [OTHER])
@@ -67,10 +67,22 @@ class SiteSecurityPack(Pack):
         findings = []
         for item in report.get('findings') or []:
             check_id, _title = FINDINGS.get(item.get('id'), OTHER)
-            evidence = {k: v for k, v in (item.get('evidence') or {}).items()
+            raw = item.get('evidence') or {}
+            evidence = {k: v for k, v in raw.items()
                         if isinstance(v, (str, int, float, bool)) or v is None}
             evidence.update(claude_seo_finding=item.get('id'),
                             claude_seo_severity=item.get('severity'))
-            findings.append(self.finding(check_id, root, short(item.get('message')), evidence,
+            details = item.get('message') or ''
+            # claude-seo keeps the reasons in lists ("max-age is under one
+            # year", the cookie names); carry the first few into the details
+            reasons = [str(r) for r in (raw.get('issues') or []) if r][:3]
+            if reasons:
+                evidence['reasons'] = reasons
+                details += ' Why: ' + ' '.join(reasons)
+            cookies = [str(c) for c in (raw.get('cookies') or []) if c][:5]
+            if cookies:
+                evidence['cookies'] = cookies
+                details += ' Cookies: ' + ', '.join(cookies) + '.'
+            findings.append(self.finding(check_id, root, short(details, 500), evidence,
                                          severity=SEVERITY.get(item.get('severity'), 'warning')))
         return findings
