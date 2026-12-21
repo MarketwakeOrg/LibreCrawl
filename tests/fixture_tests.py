@@ -2293,6 +2293,8 @@ def test_site_check_packs():
             data = (body or 'not found').encode()
             self.send_response(200 if body else 404)
             self.send_header('Content-Type', 'text/plain' if self.path.endswith('.txt') else 'text/html')
+            if self.path == '/':
+                self.send_header('Set-Cookie', 'visitor=1; Path=/')
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -2327,6 +2329,9 @@ def test_site_check_packs():
                and by_id.get('SEC-009', {}).get('category') == 'Security', str(by_id.get('SEC-009')))
         result('low-severity header gaps are info',
                by_id.get('SEC-017', {}).get('type') == 'info', str(by_id.get('SEC-017')))
+        result('cookie findings name the cookies',
+               'Cookies: visitor.' in by_id.get('SEC-026', {}).get('details', ''),
+               str(by_id.get('SEC-026')))
         result('site checks send the crawl user agent',
                seen_agents and all(a.startswith('MarketwakeCrawler/1.0') for a in seen_agents),
                str(sorted(set(seen_agents))))
@@ -2339,7 +2344,27 @@ def test_site_check_packs():
                not [i for i in off.issue_detector.get_issues() if i.get('pack', '').startswith('site-')])
 
         from src.checks import default_registry
+        from src.checks.packs import site_security
+        from src.checks.registry import SiteContext
+        fake = {'findings': [{'id': 'hsts-weak', 'severity': 'Low',
+                              'message': 'The Strict-Transport-Security header is weak.',
+                              'evidence': {'value': 'max-age=300',
+                                           'issues': ['max-age is below one year.',
+                                                      'includeSubDomains is not set.']}}]}
+        real = site_security.run_with_user_agent
+        site_security.run_with_user_agent = lambda *a, **k: fake
+        try:
+            weak = site_security.SiteSecurityPack().run(SiteContext('https://e.au'))
+        finally:
+            site_security.run_with_user_agent = real
+        result('a weak HSTS header says why',
+               weak and weak[0]['details'] == 'The Strict-Transport-Security header is weak. Why: '
+               'max-age is below one year. includeSubDomains is not set.'
+               and weak[0]['evidence']['reasons'][0] == 'max-age is below one year.',
+               str(weak))
         names = default_registry.site_issue_names()
+        result('the Content-Signal finding covers a line that is present but incomplete',
+               'Content-Signal missing or incomplete' in names and 'Content-Signal not declared' not in names)
         result('a resumed crawl recomputes site findings rather than duplicating them',
                'AI crawler access summary' in names and 'HSTS header missing' in names)
 

@@ -21,7 +21,7 @@ SKIPPED = {'webmcp-tools', 'webmcp-entry-point', 'webmcp-form-annotations', 'waf
 
 class SiteAgentAccessPack(Pack):
     id = 'site-agent-access'
-    version = '1.0.0'
+    version = '1.0.1'
     scope = 'site'
     checks = (
         CheckSpec('SAA-001', 'AI crawler access summary', CATEGORY, 'info',
@@ -40,7 +40,7 @@ class SiteAgentAccessPack(Pack):
                   how_to_fix='Protect private paths with authentication, not robots.txt.'),
         CheckSpec('SAA-005', 'robots.txt missing or unreachable', CATEGORY, 'warning',
                   how_to_fix='Serve /robots.txt with status 200.'),
-        CheckSpec('SAA-006', 'Content-Signal not declared', CATEGORY, 'info',
+        CheckSpec('SAA-006', 'Content-Signal missing or incomplete', CATEGORY, 'info',
                   why_it_matters='States search, AI input and AI training preferences. A '
                                  'proposal; Google says it does not act on it.'),
         CheckSpec('SAA-007', 'llms.txt missing or invalid', CATEGORY, 'info',
