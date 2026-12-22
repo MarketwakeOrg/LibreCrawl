@@ -2606,14 +2606,29 @@ def test_audit_data_endpoint():
     import main as app_module
     from src import auth_db, crawl_db, api_keys
 
-    site = BASE_PORT + 57
+    site, external = BASE_PORT + 57, BASE_PORT + 61
+    ext = f'http://127.0.0.1:{external}'
     routes = {'/': html('<a href="/a">a</a> <a href="/gone">gone</a> <a href="/temp">t</a> '
-                        '<a href="/old">o</a> <a href="/gone">gone again</a> ' + 'word ' * 400),
+                        '<a href="/old">o</a> <a href="/gone">gone again</a> '
+                        f'<a href="{ext}/dead">dead</a> <a href="{ext}/wall">wall</a> ' + 'word ' * 400),
               '/old': (301, '/a'),
               '/a': html('<a href="/gone">gone</a> ' + 'word ' * 400),
               '/temp': (302, '/b'),
               '/b': html('word ' * 400)}
     srv = serve(make_handler(routes), site)
+
+    class Wall(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            code = 403 if self.path == '/wall' else 404
+            self.send_response(code)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        do_HEAD = do_GET
+    ext_srv = serve(Wall, external)
     saved = (auth_db.DB_FILE, crawl_db.DB_FILE)
     tmp = tempfile.TemporaryDirectory()
     try:
@@ -2655,6 +2670,10 @@ def test_audit_data_endpoint():
                temp.get('count') == 1 and temp['urls'][0]['status'] == 302
                and temp['urls'][0].get('final_url', '').endswith('/b')
                and temp['urls'][0].get('final_status') == 200, str(temp))
+        external_targets = body.get('broken_external_link_targets', [])
+        result('audit data: broken external links list the dead outside URLs, not bot walls',
+               [(t['url'], t['status']) for t in external_targets] == [(ext + '/dead', 404)]
+               and external_targets[0]['source_count'] == 1, str(external_targets))
         targets = body.get('broken_internal_link_targets', [])
         # /old redirects to /a: not a linking page of its own. / links /gone twice: one page.
         result('audit data: broken link targets list the pages linking to them',
@@ -2671,6 +2690,7 @@ def test_audit_data_endpoint():
                client.get('/api/crawls/99999/audit_data', headers=auth).status_code == 404)
     finally:
         auth_db.DB_FILE, crawl_db.DB_FILE = saved
+        ext_srv.shutdown()
         srv.shutdown()
         tmp.cleanup()
 

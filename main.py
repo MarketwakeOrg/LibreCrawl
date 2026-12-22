@@ -1601,6 +1601,7 @@ def audit_data(crawl_id):
             'health_score': _crawl_health_score(crawl, rows, issues),
             'reports': reports,
             'broken_internal_link_targets': load_broken_link_targets(crawl_id),
+            'broken_external_link_targets': load_broken_link_targets(crawl_id, internal=False),
         })
     except Exception as e:
         import traceback

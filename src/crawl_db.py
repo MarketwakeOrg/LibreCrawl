@@ -743,23 +743,27 @@ def load_first_hop_statuses(crawl_id):
     return out
 
 
-def load_broken_link_targets(crawl_id, max_sources=10):
-    """Marketwake: internal link targets that answered 4xx, 5xx or nothing, each
-    with its status, how many pages link to it and the first few of them.
+def load_broken_link_targets(crawl_id, max_sources=10, internal=True):
+    """Marketwake: link targets that answered 4xx, 5xx or nothing, each with its
+    status, how many pages link to it and the first few of them. internal=False
+    gives the external ones, leaving out answers that mean the other site turned
+    the crawler away (401, 403, 406, 429, 999), as Broken External Links does.
 
     A URL that redirected is not a linking page: with Follow Redirects on, its
     row holds the target page's links, which the target already counts."""
     with get_db() as conn:
         cursor = conn.execute('''
             SELECT target_url, target_status, source_url FROM crawl_links
-            WHERE crawl_id = ? AND is_internal = 1
+            WHERE crawl_id = ? AND is_internal = ?
               AND target_status IS NOT NULL AND (target_status >= 400 OR target_status = 0)
               AND target_status != 429
+              AND (is_internal = 1 OR (target_status NOT IN (401, 403, 406, 999)
+                                       AND COALESCE(placement, '') != 'image'))
               AND source_url NOT IN (
                   SELECT url FROM crawled_urls WHERE crawl_id = ?
                   AND redirects IS NOT NULL AND redirects NOT IN ('', '[]'))
             ORDER BY target_url, source_url
-        ''', (crawl_id, crawl_id))
+        ''', (crawl_id, 1 if internal else 0, crawl_id))
         targets = {}
         seen = {}
         for target, status, source in cursor:
