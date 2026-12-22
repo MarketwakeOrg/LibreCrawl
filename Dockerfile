@@ -36,12 +36,23 @@ COPY requirements.txt .
 # Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Install Playwright system dependencies for all browsers (requires root)
-RUN playwright install-deps
+# Marketwake: install only Chromium, and install it BEFORE copying the code.
+# LibreCrawl's JavaScript rendering uses Chromium (the jsBrowser setting defaults to it).
+# Firefox and WebKit added about 600 MB of browsers plus their system packages.
+# Because the browser install used to come after "COPY . .", every code change
+# reinstalled all three browsers, so each redeploy left about 2 GB of build cache
+# and a new ~1.3 GB layer on the shared server. Now those layers are reused from
+# cache and a code-only deploy rebuilds only the small layers below.
+RUN playwright install-deps chromium
 
 # Create a non-root user to run the application
 RUN groupadd -r librecrawl && useradd -r -g librecrawl -u 1000 librecrawl \
     && mkdir -p /home/librecrawl && chown -R librecrawl:librecrawl /home/librecrawl
+
+# Install Chromium as the non-root user (installs to /home/librecrawl/.cache/ms-playwright)
+USER librecrawl
+RUN playwright install chromium
+USER root
 
 # Copy application code
 COPY --chown=librecrawl:librecrawl . .
@@ -54,9 +65,6 @@ RUN chown -R librecrawl:librecrawl /app
 
 # Switch to non-root user
 USER librecrawl
-
-# Install all Playwright browsers as non-root user (installs to /home/librecrawl/.cache/ms-playwright)
-RUN playwright install
 
 # Expose Flask port
 EXPOSE 5000

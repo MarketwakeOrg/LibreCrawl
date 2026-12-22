@@ -50,11 +50,17 @@ class JavaScriptRenderer:
             headless = self.config.get('js_headless', True)
             proxy = playwright_proxy(self.config)
 
-            if browser_type == 'firefox':
-                self.browser = await self.playwright.firefox.launch(headless=headless, proxy=proxy)
-            elif browser_type == 'webkit':
-                self.browser = await self.playwright.webkit.launch(headless=headless, proxy=proxy)
-            else:  # Default to chromium
+            self.browser = None
+            if browser_type in ('firefox', 'webkit'):
+                # Marketwake: the Docker image installs only Chromium, so Firefox or WebKit
+                # fails to launch there. Fall back to Chromium instead of failing the crawl.
+                try:
+                    launcher = getattr(self.playwright, browser_type)
+                    self.browser = await launcher.launch(headless=headless, proxy=proxy)
+                except Exception as e:
+                    print(f"{browser_type} is not available ({str(e).splitlines()[0] if str(e) else e}); using Chromium instead")
+                    self.browser = None
+            if self.browser is None:  # Default to chromium
                 args = ['--no-sandbox', '--disable-dev-shm-usage'] if headless else []
                 self.browser = await self.playwright.chromium.launch(headless=headless, args=args, proxy=proxy)
 
