@@ -176,6 +176,64 @@ def test_cross_domain_redirect():
         b.shutdown()
 
 
+def test_settings_follow_the_account():
+    """Marketwake: the settings page loads the copy saved on the account and never
+    pushes the browser's copy back on load. Before, an old browser copy overwrote the
+    account's settings on every page load, and the next crawl ran with it."""
+    from playwright.sync_api import sync_playwright
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          'web', 'static', 'js', 'settings.js')
+    stub = """
+        window.__posts = [];
+        window.__server = null;  // set per case: settings object, or 'down'
+        window.fetch = async (url, opts) => {
+            if (opts && opts.method === 'POST') { window.__posts.push(url); return { json: async () => ({ success: true }) }; }
+            if (url === '/api/get_settings') {
+                if (window.__server === 'down') throw new Error('offline');
+                return { json: async () => ({ success: true, settings: window.__server }) };
+            }
+            return { json: async () => ({ success: false }) };
+        };
+    """
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            def run(browser_copy, server):
+                ctx = browser.new_context()
+                page = ctx.new_page()
+                # a stand-in origin, so the page gets real browser storage
+                page.route('http://settings.test/**', lambda route: route.fulfill(
+                    status=200, content_type='text/html', body='<html><head></head><body></body></html>'))
+                page.goto('http://settings.test/')
+                page.add_script_tag(content=stub)
+                page.add_script_tag(path=script)
+                got = page.evaluate("""async ([browserCopy, server]) => {
+                    if (browserCopy) localStorage.setItem('librecrawl_settings', JSON.stringify(browserCopy));
+                    window.__server = server;
+                    await loadSettings();
+                    const kept = localStorage.getItem('librecrawl_settings');
+                    return { depth: currentSettings.maxDepth, ua: currentSettings.userAgent,
+                             stored: kept && JSON.parse(kept).maxDepth, posts: window.__posts };
+                }""", [browser_copy, server])
+                ctx.close()
+                return got
+
+            old_browser = {'maxDepth': 3, 'userAgent': 'LibreCrawl/1.0 (Web Crawler)'}
+            account = {'maxDepth': 10, 'userAgent': 'MarketwakeCrawler/1.0'}
+            got = run(old_browser, account)
+            result('settings: the account copy wins over an old browser copy',
+                   got['depth'] == 10 and got['ua'] == 'MarketwakeCrawler/1.0' and got['stored'] == 10, str(got))
+            result('settings: loading the page never writes settings to the server',
+                   got['posts'] == [], str(got['posts']))
+            got = run(old_browser, 'down')
+            result('settings: with the server down, the browser copy is used and nothing is pushed',
+                   got['depth'] == 3 and got['posts'] == [], str(got))
+            got = run(None, account)
+            result('settings: a new browser gets the account copy', got['depth'] == 10 and got['stored'] == 10, str(got))
+        finally:
+            browser.close()
+
+
 def test_external_images():
     """With crawl_external off, off-domain images (CDNs) and external links are
     HEAD-checked and listed, but the external site is never crawled."""
@@ -3217,6 +3275,7 @@ TESTS = (
     test_translations_are_not_duplicates,
     test_language_versions_group_counts,
     test_blocked_checks_are_not_broken,
+    test_settings_follow_the_account,
     test_external_images,
     test_sitemap_discovery_is_async,
     test_max_urls_counts_pages_not_images,
