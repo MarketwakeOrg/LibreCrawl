@@ -456,6 +456,59 @@ def test_discovered_counts_image_rows():
         a.shutdown()
 
 
+def test_js_browser_falls_back_to_chromium():
+    """Marketwake: the Docker image installs only Chromium. A crawl set to Firefox
+    or WebKit must still render with Chromium, not fail."""
+    import asyncio
+    from src.core import js_renderer as jr
+
+    launched = []
+
+    class FakeBrowser:
+        async def new_context(self, **kw):
+            class Ctx:
+                async def new_page(self_inner):
+                    class Page:
+                        def set_default_timeout(self, ms): pass
+                    return Page()
+            return Ctx()
+
+    class Missing:
+        def __init__(self, name): self.name = name
+        async def launch(self, **kw):
+            launched.append(self.name)
+            raise Exception("Executable doesn't exist at /home/librecrawl/.cache/ms-playwright/" + self.name)
+
+    class Chromium:
+        async def launch(self, **kw):
+            launched.append('chromium')
+            return FakeBrowser()
+
+    class FakePlaywright:
+        firefox = Missing('firefox')
+        webkit = Missing('webkit')
+        chromium = Chromium()
+
+    class Starter:
+        async def start(self): return FakePlaywright()
+
+    real = jr.async_playwright
+    jr.async_playwright = lambda: Starter()
+    try:
+        for name in ('firefox', 'webkit', 'chromium'):
+            launched.clear()
+            r = jr.JavaScriptRenderer({'js_browser': name, 'js_max_concurrent_pages': 1})
+            asyncio.run(r.initialize())
+            want = [name, 'chromium'] if name != 'chromium' else ['chromium']
+            label = (f'js browser {name}: falls back to Chromium when {name} is missing'
+                     if name != 'chromium' else 'js browser chromium: launches Chromium directly')
+            result(label,
+                   launched == want and r.browser is not None and len(r.page_pool) == 1,
+                   str(launched))
+    finally:
+        jr.async_playwright = real
+
+
 def test_js_response_time_excludes_render_wait():
     """Issue #93: response_time included js_wait_time, flagging every page."""
     if not _playwright_available():
@@ -3276,6 +3329,7 @@ TESTS = (
     test_language_versions_group_counts,
     test_blocked_checks_are_not_broken,
     test_settings_follow_the_account,
+    test_js_browser_falls_back_to_chromium,
     test_external_images,
     test_sitemap_discovery_is_async,
     test_max_urls_counts_pages_not_images,
