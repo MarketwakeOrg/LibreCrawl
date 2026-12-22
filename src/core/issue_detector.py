@@ -313,7 +313,19 @@ class IssueDetector:
                     'details': result.get('error') or default_details
                 })
 
-        if status_code >= 400 and status_code < 500:
+        if status_code == 429:
+            # Marketwake: rate limited, not broken. The page was not checked,
+            # so it stays out of the error counts and the health score.
+            issues.append({
+                'url': url,
+                'type': 'info',
+                'category': 'Technical',
+                'issue': '429 Rate Limited',
+                'details': 'The site asked the crawler to slow down (429 Too Many Requests), '
+                           'so this URL was not checked. Raise the crawl delay or lower '
+                           'concurrency for this site and recrawl it.'
+            })
+        elif status_code >= 400 and status_code < 500:
             issues.append({
                 'url': url,
                 'type': 'error',
@@ -558,7 +570,7 @@ class IssueDetector:
                     'issue': 'Broken Image (No Response)',
                     'details': f'Image does not respond: {img_url}'
                 })
-            elif status >= 400:
+            elif status >= 400 and status != 429:  # Marketwake: 429 is rate limiting
                 issues.append({
                     'url': url,
                     'type': 'error',

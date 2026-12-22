@@ -754,6 +754,7 @@ def load_broken_link_targets(crawl_id, max_sources=10):
             SELECT target_url, target_status, source_url FROM crawl_links
             WHERE crawl_id = ? AND is_internal = 1
               AND target_status IS NOT NULL AND (target_status >= 400 OR target_status = 0)
+              AND target_status != 429
               AND source_url NOT IN (
                   SELECT url FROM crawled_urls WHERE crawl_id = ?
                   AND redirects IS NOT NULL AND redirects NOT IN ('', '[]'))
