@@ -809,43 +809,40 @@ function validateSettings(settings) {
 }
 
 function loadSettings() {
-    // Try to load from localStorage first (browser-specific persistence)
+    // Marketwake: the copy saved on the server (per user account) is the source of
+    // truth, so a person's settings follow their login to any browser. This page used
+    // to push the browser's copy to the server on every load, so an old browser copy
+    // silently overwrote settings saved elsewhere (and crawls started with them).
+    // The browser copy is now only used until the server answers, or if it can't.
+    let cached = null;
     try {
         const savedSettings = localStorage.getItem('librecrawl_settings');
         if (savedSettings) {
-            const parsed = JSON.parse(savedSettings);
-            currentSettings = { ...defaultSettings, ...parsed };
-            console.log('Settings loaded from localStorage');
-
-            // Apply custom CSS after loading settings
-            applyCustomCSS();
-
-            // Sync to backend for crawler configuration
-            syncSettingsToBackend();
-            return;
+            cached = JSON.parse(savedSettings);
         }
     } catch (error) {
-        console.warn('Failed to load settings from localStorage:', error);
+        console.warn('Failed to read settings saved in this browser:', error);
     }
+    currentSettings = { ...defaultSettings, ...(cached || {}) };
+    applyCustomCSS();
 
-    // Fallback: Load from backend (legacy support)
-    fetch('/api/get_settings')
+    return fetch('/api/get_settings')
         .then(response => response.json())
         .then(data => {
-            if (data.success) {
+            if (data.success && data.settings) {
                 currentSettings = { ...defaultSettings, ...data.settings };
-                // Save to localStorage for future loads
-                localStorage.setItem('librecrawl_settings', JSON.stringify(currentSettings));
-                // Apply custom CSS after loading settings
+                try {
+                    localStorage.setItem('librecrawl_settings', JSON.stringify(currentSettings));
+                } catch (error) {
+                    console.warn('Failed to keep a copy of settings in this browser:', error);
+                }
                 applyCustomCSS();
             } else {
-                console.warn('Failed to load settings, using defaults');
-                currentSettings = { ...defaultSettings };
+                console.warn('Server did not return settings; using the copy in this browser');
             }
         })
         .catch(error => {
-            console.error('Error loading settings:', error);
-            currentSettings = { ...defaultSettings };
+            console.warn('Could not load settings from the server; using the copy in this browser:', error);
         });
 }
 
