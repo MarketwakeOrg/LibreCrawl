@@ -91,6 +91,7 @@ ANALYSIS_ISSUES = frozenset({
     'Duplicate H1',
     'Broken Internal Links',
     'Broken External Links',
+    'External Links Blocked Our Check',
     'Internal Links to Redirects',
     'Redirect Chain',
     'Redirect Loop',
@@ -227,6 +228,9 @@ def indexability(row):
         return NON_INDEXABLE, 'No Response'
     if row.get('redirects') or 300 <= status < 400:
         return NON_INDEXABLE, 'Redirected'
+    if status == RATE_LIMITED:
+        # Marketwake: not checked, so neither indexable nor broken
+        return NON_INDEXABLE, 'Rate Limited'
     if 400 <= status < 500:
         return NON_INDEXABLE, 'Client Error'
     if status >= 500:
@@ -253,7 +257,15 @@ def apply_indexability(row):
 
 
 def _is_broken(status):
-    return status is not None and (status == 0 or status >= 400)
+    return status is not None and (status == 0 or status >= 400) and status != RATE_LIMITED
+
+
+# Marketwake: answers that mean "the site turned our check away", not "this
+# page is broken". 429 asks the crawler to slow down. On another site's link,
+# 401/403/406/999 usually mean bot protection or a login wall (LinkedIn sends
+# 999): visitors get the page. On our own site, 401 and 403 stay real errors.
+RATE_LIMITED = 429
+BLOCKED_EXTERNAL_STATUSES = frozenset({401, 403, 406, RATE_LIMITED, 999})
 
 
 def _examples(urls, exclude=None):
@@ -346,6 +358,7 @@ class CrawlAnalyzer:
         outlinks = defaultdict(int)
         broken_internal = defaultdict(list)
         broken_external = defaultdict(list)
+        blocked_external = defaultdict(list)
         to_redirects = defaultdict(list)
 
         for link in links:
@@ -380,6 +393,8 @@ class CrawlAnalyzer:
                 elif _is_broken(link.get('target_status')):
                     broken_internal[source].append(
                         f'{target} ({link.get("target_status") or "no response"})')
+            elif link.get('target_status') in BLOCKED_EXTERNAL_STATUSES and not self.should_exclude(target):
+                blocked_external[source].append(f'{target} ({link.get("target_status")})')
             elif _is_broken(link.get('target_status')) and not self.should_exclude(target):
                 status = link.get('target_status')
                 broken_external[source].append(f'{target} ({status or "no response"})')
@@ -397,6 +412,14 @@ class CrawlAnalyzer:
                 'issue': 'Broken External Links',
                 'details': f"{len(targets)} link{'s' if len(targets) != 1 else ''} "
                            f"to broken external URLs: {_examples(targets)}"
+            })
+        for source, targets in blocked_external.items():
+            issues.append({
+                'url': source, 'type': 'info', 'category': 'Links',
+                'issue': 'External Links Blocked Our Check',
+                'details': f"{len(targets)} link{'s' if len(targets) != 1 else ''} "
+                           f"to sites that turned the crawler away (bot protection, a login "
+                           f"or rate limiting; visitors usually get the page): {_examples(targets)}"
             })
         for source, targets in to_redirects.items():
             issues.append({
@@ -636,7 +659,9 @@ class CrawlAnalyzer:
                 continue
             label, reason = r.get('indexability'), r.get('indexability_status')
 
-            if in_map and label == NON_INDEXABLE:
+            # Marketwake: a rate-limited URL was not checked, so its sitemap
+            # entry is not known to be wrong
+            if in_map and label == NON_INDEXABLE and reason != 'Rate Limited':
                 issues.append({
                     'url': r['url'], 'type': 'warning', 'category': 'Sitemaps',
                     'issue': 'Non-Indexable URL in Sitemap',

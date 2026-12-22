@@ -2760,6 +2760,94 @@ def test_language_versions_group_counts():
     result('language versions: examples are real duplicates',
            all(not versions.same_page_in_other_language(u, e) and e != u
                for u in sample for e in grouped[u][1]))
+def test_blocked_checks_are_not_broken():
+    """Marketwake: a 429 (slow down) is rate limiting, not a broken page, and an
+    external site that turns the crawler away (401/403/406/429/999) is not a
+    broken link. Rate-limited pages stay out of the sitemap check, the broken
+    link lists and the health score; blocked external links get one info issue."""
+    import http.server
+    from src.core import health_score as hs
+
+    site, external = BASE_PORT + 59, BASE_PORT + 60
+    base, ext = f'http://127.0.0.1:{site}', f'http://127.0.0.1:{external}'
+
+    def handler(routes):
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                code, body, ctype = routes.get(self.path, (404, 'not found', 'text/html'))
+                data = body.encode()
+                self.send_response(code)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                if self.command == 'GET':
+                    self.wfile.write(data)
+
+            do_HEAD = do_GET
+        return H
+
+    home = html('<h1>Home</h1>' + 'word ' * 300
+                + '<a href="/slow">slow</a> <a href="/ok">ok</a> <a href="/gone">gone</a> '
+                + f'<a href="{ext}/bot-wall">bot wall</a> <a href="{ext}/linkedin">li</a> '
+                + f'<a href="{ext}/members">members</a> <a href="{ext}/missing">missing</a>')
+    sitemap = (f'<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+               f'<url><loc>{base}/</loc></url><url><loc>{base}/slow</loc></url>'
+               f'<url><loc>{base}/ok</loc></url></urlset>')
+    routes = {
+        '/': (200, home, 'text/html'),
+        '/ok': (200, html('<h1>OK</h1>' + 'word ' * 300 + '<a href="/">home</a>'), 'text/html'),
+        '/slow': (429, 'Too Many Requests', 'text/html'),
+        '/sitemap.xml': (200, sitemap, 'application/xml'),
+        '/robots.txt': (200, f'User-agent: *\nAllow: /\nSitemap: {base}/sitemap.xml\n', 'text/plain'),
+    }
+    ext_routes = {'/bot-wall': (403, 'Forbidden', 'text/html'),
+                  '/linkedin': (999, 'Request denied', 'text/html'),
+                  '/members': (401, 'Unauthorized', 'text/html')}
+    a = serve(handler(routes), site)
+    b = serve(handler(ext_routes), external)
+    try:
+        crawler = crawl(base + '/', discover_sitemaps=True, max_urls=20)
+        issues = crawler.issue_detector.get_issues()
+        rows = crawler.crawl_results
+
+        def on(path, name):
+            return [i for i in issues if i['url'] == base + path and i['issue'] == name]
+
+        def anywhere(name):
+            return [i for i in issues if i['issue'] == name]
+
+        result('rate limited: a 429 is one info issue, not a client error',
+               len(on('/slow', '429 Rate Limited')) == 1 and on('/slow', '429 Rate Limited')[0]['type'] == 'info'
+               and not on('/slow', '429 Client Error'),
+               str([(i['issue'], i['type']) for i in issues if i['url'] == base + '/slow']))
+        result('rate limited: not reported as non-indexable in the sitemap',
+               not on('/slow', 'Non-Indexable URL in Sitemap'), str(anywhere('Non-Indexable URL in Sitemap')))
+        broken = ' '.join(i['details'] for i in anywhere('Broken Internal Links'))
+        result('rate limited: a link to it is not a broken link, a real 404 still is',
+               '/slow' not in broken and '/gone' in broken, broken[:160])
+        blocked = ' '.join(i['details'] for i in on('/', 'External Links Blocked Our Check'))
+        broken_ext = ' '.join(i['details'] for i in on('/', 'Broken External Links'))
+        result('external links: 401, 403 and 999 are "blocked our check", one info issue',
+               all(p in blocked for p in ('/bot-wall (403)', '/linkedin (999)', '/members (401)'))
+               and on('/', 'External Links Blocked Our Check')[0]['type'] == 'info', blocked[:200])
+        result('external links: a real 404 is still a broken external link',
+               '/missing' in broken_ext and '/bot-wall' not in broken_ext and '/linkedin' not in broken_ext,
+               broken_ext[:160])
+        score = hs.compute_health_score(rows, issues)
+        avail = score['categories']['Availability']
+        result('health score: the rate-limited URL is left out of Availability',
+               avail['pages'] == len([r for r in rows if r.get('is_internal') and not r.get('link_check_only')
+                                     and (r.get('status_code') or 0) != 429
+                                     and ('html' in (r.get('content_type') or '') or not 200 <= (r.get('status_code') or 0) < 300)]),
+               str({k: avail[k] for k in ('pages', 'pages_with_errors', 'score')}))
+    finally:
+        a.shutdown()
+        b.shutdown()
 
 
 def test_agent_readiness_detection():
@@ -3108,6 +3196,7 @@ TESTS = (
     test_audit_data_endpoint,
     test_translations_are_not_duplicates,
     test_language_versions_group_counts,
+    test_blocked_checks_are_not_broken,
     test_external_images,
     test_sitemap_discovery_is_async,
     test_max_urls_counts_pages_not_images,
