@@ -17,6 +17,7 @@ from collections import defaultdict
 from urllib.parse import urljoin
 
 from .link_manager import normalize_url
+from .language_versions import LanguageVersions
 
 INDEXABLE = 'Indexable'
 NON_INDEXABLE = 'Non-Indexable'
@@ -476,6 +477,7 @@ class CrawlAnalyzer:
         pages = [r for r in rows
                  if r.get('is_internal') and is_html(r)
                  and r.get('indexability') == INDEXABLE]
+        versions = LanguageVersions(rows)
         for field, issue_name, label in (
                 ('title', 'Duplicate Title', 'title'),
                 ('meta_description', 'Duplicate Meta Description', 'meta description'),
@@ -488,13 +490,18 @@ class CrawlAnalyzer:
             for urls in groups.values():
                 if len(urls) < 2:
                     continue
-                others = len(urls) - 1
-                for url in urls:
+                # Marketwake: a page's translations (hreflang, or a different
+                # <html lang>) are not duplicates of it
+                for url, (others, shown) in versions.group(urls, EXAMPLES_PER_ISSUE).items():
+                    if others < 1:
+                        continue
+                    more = others - len(shown)
+                    listed = ', '.join(shown) + (f' (+{more} more)' if more > 0 else '')
                     issues.append({
                         'url': url, 'type': 'warning', 'category': 'Duplication',
                         'issue': issue_name,
                         'details': f"Same {label} as {others} other indexable "
-                                   f"page{'s' if others != 1 else ''}: {_examples(urls, url)}"
+                                   f"page{'s' if others != 1 else ''}: {listed}"
                     })
 
     # ------------------------------------------------------------------

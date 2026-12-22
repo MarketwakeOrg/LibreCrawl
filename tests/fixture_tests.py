@@ -2675,6 +2675,93 @@ def test_audit_data_endpoint():
         tmp.cleanup()
 
 
+def test_translations_are_not_duplicates():
+    """Marketwake: the English, German and Chinese versions of a page often keep
+    one title, description and H1. Linked by hreflang (or with a different
+    <html lang>), they are translations, not duplicates, as Lumar treats them.
+    A real duplicate inside one language is still reported."""
+    site = BASE_PORT + 58
+    base = f'http://127.0.0.1:{site}'
+
+    def page(lang, path, alternates, title='Seating | Example Co', h1='Seating'):
+        links = ''.join(f'<link rel="alternate" hreflang="{code}" href="{href}">'
+                        for code, href in alternates)
+        return (f'<html lang="{lang}"><head><title>{title}</title>'
+                f'<meta name="description" content="Seating systems for every vehicle, built for comfort.">'
+                f'{links}</head><body><h1>{h1}</h1><p>{"word " * 320}</p>'
+                f'<a href="/">home</a> <a href="/de/seating">de</a> <a href="/zh/seating">zh</a> '
+                f'<a href="/fr/seating">fr</a> <a href="/seating-copy">copy</a></body></html>')
+
+    alternates = [('en', base + '/seating'), ('de', '/de/seating'), ('zh', base + '/zh/seating/')]
+    routes = {
+        '/': html('<a href="/seating">seating</a>'),
+        '/seating': page('en', '/seating', alternates),
+        '/de/seating': page('de', '/de/seating', alternates),
+        '/zh/seating': page('zh', '/zh/seating', alternates),
+        # No hreflang, but a different <html lang>: still a translation
+        '/fr/seating': page('fr', '/fr/seating', []),
+        # Same language, same title, no hreflang: a real duplicate of /seating
+        '/seating-copy': page('en', '/seating-copy', []),
+    }
+    srv = serve(make_handler(routes), site)
+    try:
+        crawler = crawl(base + '/', max_urls=20, enable_duplication_check=True,
+                        duplication_threshold=0.85)
+        issues = crawler.issue_detector.get_issues()
+
+        def flagged(name):
+            return sorted(i['url'].replace(base, '') for i in issues if i['issue'] == name)
+
+        def details(name, path):
+            return next((i['details'] for i in issues
+                         if i['issue'] == name and i['url'] == base + path), '')
+
+        result('translations: only the real same-language pair has a duplicate title',
+               flagged('Duplicate Title') == ['/seating', '/seating-copy'], str(flagged('Duplicate Title')))
+        result('translations: the duplicate title counts only the real duplicate',
+               details('Duplicate Title', '/seating').startswith('Same title as 1 other')
+               and '/seating-copy' in details('Duplicate Title', '/seating')
+               and '/de/' not in details('Duplicate Title', '/seating'),
+               details('Duplicate Title', '/seating'))
+        result('translations: meta description and H1 follow the same rule',
+               flagged('Duplicate Meta Description') == ['/seating', '/seating-copy']
+               and flagged('Duplicate H1') == ['/seating', '/seating-copy'],
+               f"{flagged('Duplicate Meta Description')} {flagged('Duplicate H1')}")
+        result('translations: duplicate content leaves language versions out',
+               flagged('Duplicate Content Detected') == ['/seating', '/seating-copy']
+               and details('Duplicate Content Detected', '/seating').startswith('1 similar page'),
+               f"{flagged('Duplicate Content Detected')} {details('Duplicate Content Detected', '/seating')[:90]}")
+    finally:
+        srv.shutdown()
+
+
+def test_language_versions_group_counts():
+    """Marketwake: LanguageVersions.group counts duplicates per page from tallies
+    (no pairwise walk), matching a direct pairwise count."""
+    import random
+    from src.core.language_versions import LanguageVersions
+
+    rng = random.Random(7)
+    rows, urls = [], []
+    for i in range(300):
+        langs = ['en', 'de', 'zh', ''][i % 4]
+        url = f'https://x.test/{langs or "xx"}/p{i // 4}'
+        alts = ([{'lang': l, 'url': f'https://x.test/{l}/p{i // 4}'} for l in ('en', 'de', 'zh')]
+                if rng.random() < 0.6 else [])
+        rows.append({'url': url, 'lang': langs, 'hreflang': alts})
+        urls.append(url)
+    versions = LanguageVersions(rows)
+    sample = urls[:120]
+    grouped = versions.group(sample)
+    pairwise = {u: len(versions.real_duplicates(u, sample)) for u in sample}
+    result('language versions: tallied counts match a pairwise count',
+           all(grouped[u][0] == pairwise[u] for u in sample),
+           str([(u, grouped[u][0], pairwise[u]) for u in sample if grouped[u][0] != pairwise[u]][:3]))
+    result('language versions: examples are real duplicates',
+           all(not versions.same_page_in_other_language(u, e) and e != u
+               for u in sample for e in grouped[u][1]))
+
+
 def test_agent_readiness_detection():
     """Marketwake: WebMCP tools are detected and reported, never called."""
     import json
@@ -3019,6 +3106,8 @@ TESTS = (
     test_page_check_pack,
     test_health_score,
     test_audit_data_endpoint,
+    test_translations_are_not_duplicates,
+    test_language_versions_group_counts,
     test_external_images,
     test_sitemap_discovery_is_async,
     test_max_urls_counts_pages_not_images,
