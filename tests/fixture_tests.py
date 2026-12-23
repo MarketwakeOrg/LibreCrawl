@@ -784,6 +784,63 @@ def test_crawl_delay_is_honoured():
         srv.shutdown()
 
 
+def test_spider_records_robots_blocked_urls():
+    """Marketwake: Spider mode used to drop URLs robots.txt disallows before
+    fetching and save no row, so an audit could not say what was blocked (Lumar
+    reports these). Now each internal disallowed URL gets a "Blocked by
+    robots.txt" row and a warning, without being requested, and it stays out of
+    the health score."""
+    site, other = BASE_PORT + 63, BASE_PORT + 64
+    hits, other_hits = [], []
+    base, base_o = f'http://127.0.0.1:{site}', f'http://127.0.0.1:{other}'
+    srv = serve(make_handler({
+        '/robots.txt': 'User-agent: *\nDisallow: /private\nDisallow: /drafts/\n',
+        '/': html(f'<title>Home</title><a href="/public">p</a><a href="/private">x</a>'
+                  f'<a href="/drafts/one">a</a><a href="{base_o}/private">ext</a>'),
+        '/public': html('<title>Public</title><a href="/private">x</a>'),
+        '/private': html('<title>Secret</title><a href="/deeper">d</a>'),
+        '/drafts/one': html('<title>Admin</title>'),
+        '/deeper': html('<title>Deeper</title>'),
+    }, hits=hits), site)
+    srv_o = serve(make_handler({
+        '/robots.txt': 'User-agent: *\nDisallow: /private\n',
+        '/private': html('<title>Other</title>'),
+    }, hits=other_hits), other)
+    try:
+        c = crawl(base + '/', respect_robots=True, max_depth=4)
+        rows = {r['url']: r for r in c.crawl_results}
+        blocked = sorted(u for u, r in rows.items() if r.get('error_type') == 'blocked_by_robots')
+        result('robots spider: disallowed internal URLs get a row',
+               blocked == [base + '/drafts/one', base + '/private'], str(blocked))
+        result('robots spider: disallowed URLs are never requested, and nothing is followed from them',
+               not any(h.split()[1].startswith(('/private', '/drafts', '/deeper')) for h in hits),
+               str(hits))
+        result('robots spider: allowed pages are still crawled normally',
+               rows.get(base + '/public', {}).get('status_code') == 200)
+        # External links still get their usual status check (a HEAD); they are
+        # not crawled and get no blocked row
+        result('robots spider: a disallowed URL on another site gets no blocked row',
+               rows.get(base_o + '/private', {}).get('error_type') != 'blocked_by_robots'
+               and not any(h.startswith('GET /private') for h in other_hits), str(other_hits))
+        issues = [i for i in c.issue_detector.get_issues() if i.get('issue') == 'Blocked by robots.txt']
+        result('robots spider: one warning per blocked URL',
+               sorted(i['url'] for i in issues) == blocked and all(i['type'] == 'warning' for i in issues),
+               str([(i['url'], i['type']) for i in issues]))
+        hs = c.current_health_score()
+        pages = hs['categories']['Availability']['pages']
+        result('robots spider: blocked URLs are left out of the health score',
+               pages == 2, f'Availability scores {pages} pages (home and /public expected)')
+        hits.clear()
+        c2 = crawl(base + '/', respect_robots=False, max_depth=4)
+        rows2 = {r['url']: r for r in c2.crawl_results}
+        result('robots spider: with robots.txt ignored, those pages are crawled as usual',
+               rows2.get(base + '/private', {}).get('status_code') == 200
+               and not any(r.get('error_type') == 'blocked_by_robots' for r in rows2.values()))
+    finally:
+        srv.shutdown()
+        srv_o.shutdown()
+
+
 def test_list_mode_fetches_only_the_list():
     """List mode fetches the listed URLs across any number of sites,
     follows no links, skips sitemaps and honours robots.txt."""
@@ -3341,6 +3398,7 @@ TESTS = (
     test_empty_alt_is_not_missing_alt,
     test_crawl_delay_is_honoured,
     test_list_mode_fetches_only_the_list,
+    test_spider_records_robots_blocked_urls,
     test_custom_extraction,
     test_ngram_analyzer,
     test_ngram_extraction,
