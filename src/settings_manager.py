@@ -444,7 +444,9 @@ class SettingsManager:
 
             # Validate numeric ranges
             numeric_validations = {
-                'maxDepth': (1, 10),
+                # Marketwake: up to 25 for large sites (default stays 10). Server load
+                # is bounded by maxUrls, not depth.
+                'maxDepth': (1, 25),
                 'maxUrls': (1, 5000000),
                 'crawlDelay': (0, 60),
                 'timeout': (1, 120),

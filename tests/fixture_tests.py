@@ -176,6 +176,37 @@ def test_cross_domain_redirect():
         b.shutdown()
 
 
+def test_depth_cap_25():
+    """Marketwake: depth can go up to 25 (default 10); 26 is refused. On a real
+    audit, depth 10 stopped two long paginated lists at page 11."""
+    from src.settings_manager import SettingsManager
+    m = SettingsManager(tier='admin')
+    base = m.get_settings()
+    result('depth: default is 10', base.get('maxDepth') == 10, str(base.get('maxDepth')))
+    for depth, ok in ((25, True), (26, False), (0, False)):
+        s = dict(base); s['maxDepth'] = depth
+        got = m.validate_settings(s)
+        result(f'depth: {depth} is {"accepted" if ok else "refused"}', bool(got) == ok, str(got))
+    s = dict(base); s['maxDepth'] = 25
+    saved, msg = m.save_settings(s)
+    result('depth: saving 25 works and reaches the crawler config',
+           saved and m.get_crawler_config()['max_depth'] == 25, msg)
+
+    # A chain of 20 pages, each linking only to the next: depth 15 must reach page 15
+    site = BASE_PORT + 62
+    routes = {'/': html('<a href="/p/1">next</a>')}
+    for i in range(1, 21):
+        routes[f'/p/{i}'] = html(f'<title>Page {i}</title><a href="/p/{i + 1}">next</a>')
+    srv = serve(make_handler(routes), site)
+    try:
+        crawler = crawl(f'http://127.0.0.1:{site}/', max_depth=15, max_urls=100)
+        pages = sorted(int(r['url'].rsplit('/', 1)[1]) for r in crawler.crawl_results if '/p/' in r['url'])
+        result('depth: a crawl set to 15 follows the chain to page 15 and stops',
+               pages and max(pages) == 15, f'deepest page {max(pages) if pages else None}')
+    finally:
+        srv.shutdown()
+
+
 def test_settings_follow_the_account():
     """Marketwake: the settings page loads the copy saved on the account and never
     pushes the browser's copy back on load. Before, an old browser copy overwrote the
@@ -3329,6 +3360,7 @@ TESTS = (
     test_language_versions_group_counts,
     test_blocked_checks_are_not_broken,
     test_settings_follow_the_account,
+    test_depth_cap_25,
     test_js_browser_falls_back_to_chromium,
     test_external_images,
     test_sitemap_discovery_is_async,
