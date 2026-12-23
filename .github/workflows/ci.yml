@@ -62,6 +62,10 @@ jobs:
 
   start-script-macos:
     name: start-librecrawl.sh (macOS, Apple Silicon, Homebrew Python)
+    # Marketwake fork: turned off. GitHub's macOS runners never pick up jobs
+    # on this fork, so they sat queued and every CI run showed "failed".
+    # Delete this line to turn the job back on.
+    if: false
     runs-on: macos-latest
     timeout-minutes: 30
     env:
@@ -93,6 +97,8 @@ jobs:
 
   start-script-macos-python-org:
     name: start-librecrawl.sh (macOS, Apple Silicon, python.org installer)
+    # Marketwake fork: turned off, same reason as start-script-macos above.
+    if: false
     runs-on: macos-latest
     timeout-minutes: 30
     env:
