@@ -57,6 +57,7 @@ async function openDashboard() {
                         <button class="btn btn-primary" style="margin-right: 5px; padding: 6px 12px; font-size: 13px;" onclick="loadCrawlFromDashboard(${crawl.id})">Load</button>
                         ${['paused', 'failed', 'running', 'stopped'].includes(status) ? `<button class="btn btn-secondary" style="margin-right: 5px; padding: 6px 12px; font-size: 13px;" onclick="resumeCrawlFromDashboard(${crawl.id})">Resume</button>` : ''}
                         ${crawl.has_warc ? `<a class="btn btn-secondary" style="margin-right: 5px; padding: 6px 12px; font-size: 13px;" href="/api/crawls/${crawl.id}/warc" title="Web archive: open it in replayweb.page">WARC</a>` : ''}
+                        ${canArchiveCrawl(status) ? `<button class="btn btn-secondary" style="margin-right: 5px; padding: 6px 12px; font-size: 13px;" title="Keep the crawl and its data, but mark it archived" onclick="archiveCrawlFromDashboard(${crawl.id})">Archive</button>` : ''}
                         <button class="btn btn-danger" style="padding: 6px 12px; font-size: 13px;" onclick="deleteCrawlFromDashboard(${crawl.id})">Delete</button>
                     </td>
                 </tr>
@@ -228,8 +229,32 @@ async function resumeCrawlFromDashboard(crawlId) {
     }
 }
 
+// Marketwake: Archive keeps a crawl (and its trend history) instead of deleting it
+function canArchiveCrawl(status) {
+    return ['completed', 'stopped', 'failed'].includes(status);
+}
+
+async function archiveCrawlFromDashboard(crawlId) {
+    if (!confirm('Archive this crawl? It stays saved and can still be loaded.')) return;
+
+    try {
+        const response = await fetch(`/api/crawls/${crawlId}/archive`, { method: 'POST' });
+        const data = await response.json();
+
+        if (data.success) {
+            showNotification('Crawl archived', 'success');
+            openDashboard();
+        } else {
+            alert('Error archiving crawl: ' + (data.error || data.message));
+        }
+    } catch (error) {
+        console.error('Error archiving crawl:', error);
+        alert('Error archiving crawl');
+    }
+}
+
 async function deleteCrawlFromDashboard(crawlId) {
-    if (!confirm('Delete this crawl permanently? This cannot be undone.')) return;
+    if (!confirm('Delete this crawl permanently? This cannot be undone. (Archive keeps it instead.)')) return;
 
     try {
         const response = await fetch(`/api/crawls/${crawlId}/delete`, {
