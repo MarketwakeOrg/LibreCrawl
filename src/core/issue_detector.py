@@ -261,6 +261,13 @@ class IssueDetector:
         url = result.get('url', '')
         word_count = result.get('word_count') or 0
 
+        # Marketwake: indexable pages only, as Lumar does. A canonicalised page
+        # (pagination, filtered lists) or a redirecting URL carrying its landing
+        # page's content is not the page a search engine would index, so a thin
+        # flag on it is noise.
+        if not self._is_indexable(result):
+            return
+
         if word_count < 300:
             issues.append({
                 'url': url,
@@ -684,12 +691,24 @@ class IssueDetector:
         with self.issues_lock:
             self.detected_issues.extend(issues)
 
+    @staticmethod
+    def _is_indexable(result):
+        """Marketwake: whether a row is a page a search engine would index."""
+        from .crawl_analysis import indexability, INDEXABLE
+        return indexability(result)[0] == INDEXABLE
+
     def _duplication_candidates(self, all_results):
         """Pages eligible for duplicate detection, with normalised fields and token sets."""
         pages = []
         for result in all_results:
             url = result.get('url', '')
             if not url or self._should_exclude(url):
+                continue
+            # Marketwake: indexable pages only, as Lumar does. Canonicalised and
+            # noindex pages, and redirecting URLs (whose row carries the landing
+            # page's content), are left out, so they neither get a duplicate flag
+            # nor count as another page's duplicate.
+            if not self._is_indexable(result):
                 continue
             status = result.get('status_code')
             if status is not None and status != 200:
