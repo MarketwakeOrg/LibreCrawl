@@ -297,9 +297,11 @@ class IssueDetector:
                               'Could not establish a secure connection (certificate or TLS issue).'),
                 'connection_error': ('Connection Error',
                                      'Could not connect to the server.'),
-                # Marketwake: a listed URL robots.txt disallows (list mode)
+                # Marketwake: a URL robots.txt disallows (listed, or found by the spider)
                 'blocked_by_robots': ('Blocked by robots.txt',
-                                      'robots.txt disallows this URL, so it was not fetched.'),
+                                      'robots.txt disallows this URL, so it was not fetched. '
+                                      'Search engines and AI crawlers that obey robots.txt '
+                                      'will not read it either. Check this is intended.'),
             }
             if error_type and error_type != 'file_too_large':
                 title, default_details = error_label_map.get(
@@ -307,10 +309,12 @@ class IssueDetector:
                 )
                 issues.append({
                     'url': url,
-                    'type': 'error',
+                    # Marketwake: a robots.txt block is often deliberate, so a warning
+                    'type': 'warning' if error_type == 'blocked_by_robots' else 'error',
                     'category': 'Technical',
                     'issue': title,
-                    'details': result.get('error') or default_details
+                    'details': (default_details if error_type == 'blocked_by_robots'
+                                else result.get('error') or default_details)
                 })
 
         if status_code == 429:

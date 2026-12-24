@@ -133,6 +133,8 @@ def _scopes(rows):
         status = row.get('status_code') or 0
         if status == 429:
             continue  # Marketwake: rate limited, not checked, so not scored
+        if row.get('error_type') == 'blocked_by_robots':
+            continue  # Marketwake: not fetched (robots.txt), so not scored
         is_html = 'html' in (row.get('content_type') or '').lower()
         ok = 200 <= status < 300
         if is_html or not ok:

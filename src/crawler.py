@@ -1239,13 +1239,14 @@ class WebCrawler:
             return self._crawl_url_with_requests(url, depth)
 
     def _robots_blocked_result(self, url, depth):
-        """In list mode, a row for a listed URL robots.txt disallows.
+        """A row for a URL robots.txt disallows, made without fetching it.
 
-        Spider mode filters these before queueing, but a list is seeded
-        directly, so the check happens at fetch time and the URL still
-        gets a row saying why it was skipped.
+        Marketwake: in both modes. A listed URL gets one, and in Spider mode a
+        disallowed internal URL is queued (see _should_crawl_url) and lands
+        here, so the audit can report it as Lumar does. Nothing is fetched and
+        no links are followed from it.
         """
-        if self.config.get('list_mode') and self.config.get('respect_robots', True):
+        if self.config.get('respect_robots', True):
             if self._check_robots_txt(url):
                 return None
             result = self.seo_extractor.create_empty_result(
@@ -2112,11 +2113,6 @@ class WebCrawler:
             if not self.link_manager.is_internal(url):
                 return False
 
-        # Check robots.txt
-        if self.config['respect_robots']:
-            if not self._check_robots_txt(url):
-                return False
-
         # Check file extensions
         path = parsed.path.lower()
         if '.' in path:
@@ -2145,6 +2141,15 @@ class WebCrawler:
                     break
             if not pattern_match:
                 return False
+
+        # Check robots.txt last, so it only decides for URLs every other rule
+        # lets through. Marketwake: an internal URL robots.txt disallows is
+        # still queued in Spider mode; at fetch time it becomes a "Blocked by
+        # robots.txt" row without being requested. External ones are dropped.
+        if self.config['respect_robots']:
+            if not self._check_robots_txt(url):
+                return (not self.config.get('list_mode')
+                        and self.link_manager.is_internal(url))
 
         return True
 
