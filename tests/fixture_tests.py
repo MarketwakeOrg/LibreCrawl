@@ -2182,6 +2182,85 @@ def test_crawls_are_private_to_their_owner_and_guest_session():
                owner_sees == 200 and guest_sees_own == 200, f'owner {owner_sees}, guest {guest_sees_own}')
 
 
+def test_archive_button():
+    """Marketwake: crawls could only be loaded or deleted from the interface;
+    archiving needed a direct API call. Both crawl lists (the Crawl History
+    window on the main page and /dashboard) now have an Archive button for
+    finished crawls, and archiving keeps the crawl."""
+    import tempfile, threading
+    from werkzeug.serving import make_server
+    from playwright.sync_api import sync_playwright
+    os.environ.setdefault('LOCAL_MODE', 'true')
+    import main as app_module
+    from src import auth_db, crawl_db
+
+    saved = (auth_db.DB_FILE, crawl_db.DB_FILE)
+    tmp = tempfile.TemporaryDirectory()
+    port = BASE_PORT + 65
+    server = None
+    try:
+        auth_db.DB_FILE = crawl_db.DB_FILE = os.path.join(tmp.name, 'archive.db')
+        auth_db.init_db()
+        crawl_db.init_crawl_tables()
+        with auth_db.get_db() as conn:
+            conn.execute("INSERT INTO users (id, username, email, password_hash, verified, tier) "
+                         "VALUES (1, 'archiver', 'a@example.test', 'x', 1, 'admin')")
+        done_a = crawl_db.create_crawl(1, 's', 'https://a.example.test/', 'a.example.test', {})
+        done_b = crawl_db.create_crawl(1, 's', 'https://b.example.test/', 'b.example.test', {})
+        running = crawl_db.create_crawl(1, 's', 'https://c.example.test/', 'c.example.test', {})
+        crawl_db.set_crawl_status(done_a, 'completed')
+        crawl_db.set_crawl_status(done_b, 'completed')
+
+        app = app_module.app
+        cookie = app.session_interface.get_signing_serializer(app).dumps(
+            {'user_id': 1, 'username': 'archiver', 'tier': 'admin'})
+        server = make_server('127.0.0.1', port, app, threaded=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f'http://127.0.0.1:{port}'
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            try:
+                ctx = browser.new_context()
+                ctx.add_cookies([{'name': app.config.get('SESSION_COOKIE_NAME', 'session'),
+                                  'value': cookie, 'url': base}])
+                page = ctx.new_page()
+                page.on('dialog', lambda d: d.accept())
+
+                page.goto(base + '/dashboard')
+                page.wait_for_selector('#crawls-tbody button', timeout=15000)
+                archive = page.locator('#crawls-tbody button', has_text='Archive')
+                result('archive: /dashboard shows Archive for the 2 finished crawls, not the running one',
+                       archive.count() == 2, f'{archive.count()} Archive buttons')
+                page.locator(f'#crawls-tbody tr:has(a[href="https://a.example.test/"]) button',
+                             has_text='Archive').click()
+                page.wait_for_function("() => document.querySelectorAll('#crawls-tbody .status-archived').length === 1",
+                                       timeout=10000)
+                result('archive: clicking it on /dashboard archives the crawl and keeps it',
+                       (crawl_db.get_crawl_by_id(done_a) or {}).get('status') == 'archived')
+
+                page.goto(base + '/')
+                page.evaluate('openDashboard()')
+                page.wait_for_selector('#dashboardContent table', timeout=15000)
+                modal = page.locator('#dashboardContent button', has_text='Archive')
+                result('archive: the Crawl History window shows Archive only for the finished crawl left',
+                       modal.count() == 1, f'{modal.count()} Archive buttons')
+                modal.first.click()
+                deadline = time.time() + 10
+                while time.time() < deadline and (crawl_db.get_crawl_by_id(done_b) or {}).get('status') != 'archived':
+                    time.sleep(0.2)
+                result('archive: clicking it in the Crawl History window archives the crawl',
+                       (crawl_db.get_crawl_by_id(done_b) or {}).get('status') == 'archived'
+                       and (crawl_db.get_crawl_by_id(running) or {}).get('status') == 'running')
+            finally:
+                browser.close()
+    finally:
+        if server:
+            server.shutdown()
+        auth_db.DB_FILE, crawl_db.DB_FILE = saved
+        tmp.cleanup()
+
+
 def test_warc_download_list_and_delete_endpoints():
     from src import auth_db, crawl_db
     from src.core import warc_archiver
@@ -3459,6 +3538,7 @@ TESTS = (
     test_warc_javascript_mode_archives_what_the_browser_loads,
     test_warc_setting_needs_the_javascript_tier,
     test_warc_download_list_and_delete_endpoints,
+    test_archive_button,
     test_crawls_are_private_to_their_owner_and_guest_session,
     test_redirect_responses_and_temporary_flag,
     test_agent_readiness_detection,
