@@ -715,8 +715,8 @@ function validateSettings(settings) {
     const errors = [];
 
     // Validate numeric ranges
-    if (settings.maxDepth < 1 || settings.maxDepth > 10) {
-        errors.push('Max depth must be between 1 and 10');
+    if (settings.maxDepth < 1 || settings.maxDepth > 25) {
+        errors.push('Max depth must be between 1 and 25');
     }
 
     if (settings.maxUrls < 1 || settings.maxUrls > 5000000) {
