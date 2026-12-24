@@ -2973,6 +2973,51 @@ def test_audit_data_endpoint():
         tmp.cleanup()
 
 
+def test_content_checks_skip_non_indexable_pages():
+    """Marketwake: on a real audit, 39 of 51 "Duplicate Content Detected" flags and
+    36 of 47 "Thin Content" flags were canonicalised pagination pages, and most of
+    the rest were redirecting URLs carrying their landing page's content. Lumar
+    leaves non-indexable pages out of both reports; now LibreCrawl does too."""
+    site = BASE_PORT + 66
+    base = f'http://127.0.0.1:{site}'
+    words = ' '.join(f'word{i}' for i in range(400))
+    article = f'<h1>Guide</h1><p>{words}</p>'
+    routes = {
+        '/': html('<title>Home</title>' + ' '.join(f'w{i}' for i in range(400))
+                  + '<a href="/guide">g</a><a href="/guide-copy">c</a><a href="/list/2">p</a>'
+                  + '<a href="/old-guide">o</a><a href="/short">s</a><a href="/hidden">h</a>'),
+        '/guide': _page('Guide', article),
+        '/guide-copy': _page('Guide', article),                            # indexable duplicate
+        '/old-guide': (301, '/guide'),                                     # redirect to the guide
+        '/short': _page('Short', '<p>only a few words here</p>'),          # indexable and thin
+        '/hidden': _page('Hidden', '<p>tiny noindex page</p>', '<meta name="robots" content="noindex">'),
+        '/list/3': _page('Guide', '<h1>Guide</h1><p>tiny paginated page</p>',  # canonicalised, thin, same title
+                         f'<link rel="canonical" href="{base}/guide">'),
+    }
+    routes['/list/2'] = _page('Guide', article + '<a href="/list/3">3</a>',
+                              f'<link rel="canonical" href="{base}/guide">')
+    srv = serve(make_handler(routes), site)
+    try:
+        c = crawl(base + '/', follow_redirects=True, max_depth=3,
+                  enable_duplication_check=True, duplication_threshold=0.85)
+        issues = c.issue_detector.get_issues()
+        path = lambda u: u.replace(base, '')
+        dup = sorted(path(i['url']) for i in issues if i['issue'] == 'Duplicate Content Detected')
+        thin = sorted(path(i['url']) for i in issues if i['issue'] == 'Thin Content')
+        rows = {path(r['url']): r for r in c.crawl_results}
+        result('content: the test site has the canonicalised, noindex and redirect rows',
+               all(p in rows for p in ('/list/2', '/list/3', '/hidden', '/old-guide')), str(sorted(rows)))
+        result('content: two indexable copies are still flagged as duplicates of each other',
+               dup == ['/guide', '/guide-copy'], str(dup))
+        dup_details = ' '.join(i['details'] for i in issues if i['issue'] == 'Duplicate Content Detected')
+        result('content: canonicalised pages and redirecting URLs are not named as duplicates',
+               '/list/2' not in dup_details and '/old-guide' not in dup_details, dup_details[:200])
+        result('content: thin content is flagged on indexable pages only',
+               thin == ['/short'], str(thin))
+    finally:
+        srv.shutdown()
+
+
 def test_translations_are_not_duplicates():
     """Marketwake: the English, German and Chinese versions of a page often keep
     one title, description and H1. Linked by hreflang (or with a different
@@ -3493,6 +3538,7 @@ TESTS = (
     test_health_score,
     test_audit_data_endpoint,
     test_translations_are_not_duplicates,
+    test_content_checks_skip_non_indexable_pages,
     test_language_versions_group_counts,
     test_blocked_checks_are_not_broken,
     test_settings_follow_the_account,
